@@ -13,8 +13,8 @@ use veil_core::{
     builtin_templates, AddKernelRequest, CreateProfileRequest, CreateTemplateRequest,
     DetectedProxy, FingerprintConfig, FingerprintGenerator, GeoLocation, GeoProbeResult,
     KernelEntry, KernelKind, OsType, Profile, ProfileTemplate, ProfileWithStatus, ProxyConfig,
-    ProxyProtocol, Result, RuntimeProfileStatus, StartProfileOptions, UpdateProfileRequest,
-    UpdateTemplateRequest, VeilError,
+    ProxyProtocol, Result, RuntimeProfileStatus, StartProfileOptions, StealthMode,
+    UpdateProfileRequest, UpdateTemplateRequest, VeilError,
 };
 use veil_proxy::{
     detect_local_proxies, parse_proxy_config_text, probe_proxy, LocalProxyHandle,
@@ -23,8 +23,11 @@ use veil_proxy::{
 use veil_stealth::{write_native_patch_config, write_stealth_extension};
 use veil_storage::Storage;
 
+use std::path::Path;
+
 use crate::args::{build_launch_args, LaunchArgsInput};
 use crate::cdp::{spawn_cdp_stealth_guard, wait_for_cdp_endpoint, CdpGuardHandle};
+use crate::downloader::{start_cft_download, KernelDownloadStatus};
 use crate::kernel::{discover_system_kernels, infer_kernel_kind, parse_major_version, probe_binary_version};
 
 struct RunningInstance {
@@ -37,6 +40,7 @@ struct RunningInstance {
 pub struct ProfileManager {
     storage: Storage,
     running: Arc<RwLock<HashMap<Uuid, RunningInstance>>>,
+    download_status: Arc<RwLock<KernelDownloadStatus>>,
 }
 
 impl ProfileManager {
@@ -44,7 +48,16 @@ impl ProfileManager {
         Self {
             storage,
             running: Arc::new(RwLock::new(HashMap::new())),
+            download_status: Arc::new(RwLock::new(KernelDownloadStatus::default())),
         }
+    }
+
+    pub async fn start_cft_download(&self) -> Result<KernelDownloadStatus> {
+        start_cft_download(self.storage.clone(), self.download_status.clone()).await
+    }
+
+    pub async fn get_cft_download_status(&self) -> KernelDownloadStatus {
+        self.download_status.read().await.clone()
     }
 
     pub fn storage(&self) -> &Storage {
@@ -293,6 +306,7 @@ impl ProfileManager {
         fp.canvas_mode = src.fingerprint.canvas_mode;
         fp.audio_mode = src.fingerprint.audio_mode;
         fp.client_rects_mode = src.fingerprint.client_rects_mode;
+        fp.stealth_mode = src.fingerprint.stealth_mode;
 
         let name = custom_name
             .map(|s| s.trim().to_string())
@@ -387,6 +401,7 @@ impl ProfileManager {
         }
 
         let paths = self.storage.dir_manager().ensure_profile_dirs(id)?;
+        let _ = seed_browser_preferences(&paths.user_data_dir, &profile.fingerprint);
 
         // Start per-profile fail-closed local proxy gateway if proxy is configured.
         let mut proxy_handle = if profile.proxy.protocol != ProxyProtocol::Direct {
@@ -396,20 +411,25 @@ impl ProfileManager {
         };
         let local_proxy_port = proxy_handle.as_ref().map(|h| h.port());
 
-        // Prepare stealth artifacts according to kernel capability.
+        // Prepare stealth artifacts according to kernel capability & stealth mode.
         match kernel.kind {
             KernelKind::PatchedChromium => {
                 write_native_patch_config(&paths.native_patch_config, &profile.fingerprint)?;
             }
             KernelKind::ChromiumForTesting => {
-                write_stealth_extension(&paths.runtime_ext_dir, &profile.fingerprint)?;
+                if profile.fingerprint.stealth_mode == StealthMode::Spoofed {
+                    write_stealth_extension(&paths.runtime_ext_dir, &profile.fingerprint)?;
+                }
             }
             KernelKind::StandardChrome => {}
         }
 
-        // StandardChrome always needs CDP stealth injection because Chrome 137+ disables --load-extension.
-        let needs_cdp_stealth = kernel.kind == KernelKind::StandardChrome;
-        let use_cdp = options.enable_cdp || needs_cdp_stealth;
+        // StandardChrome and ChromiumForTesting both attach CDP Emulation guard (covering timezone/locale/workers),
+        // while StandardChrome also injects JS stealth via CDP in Spoofed mode because Chrome 137+ disables --load-extension.
+        let inject_js_via_cdp = kernel.kind == KernelKind::StandardChrome
+            && profile.fingerprint.stealth_mode == StealthMode::Spoofed;
+        let needs_cdp_guard = kernel.kind != KernelKind::PatchedChromium;
+        let use_cdp = options.enable_cdp || needs_cdp_guard;
         let cdp_port = if use_cdp {
             Some(allocate_ephemeral_port()?)
         } else {
@@ -430,7 +450,7 @@ impl ProfileManager {
             local_proxy_port,
             cdp_port,
             options: &options,
-            defer_start_url_to_cdp: needs_cdp_stealth && effective_start_url.is_some(),
+            defer_start_url_to_cdp: needs_cdp_guard && effective_start_url.is_some(),
         });
 
         let mut cmd = Command::new(&kernel_path);
@@ -461,10 +481,11 @@ impl ProfileManager {
         if let Some(port) = cdp_port {
             match wait_for_cdp_endpoint(port, Duration::from_secs(12)).await {
                 Ok(endpoints) => {
-                    if needs_cdp_stealth {
+                    if needs_cdp_guard {
                         match spawn_cdp_stealth_guard(
                             &endpoints.browser_ws_url,
                             profile.fingerprint.clone(),
+                            inject_js_via_cdp,
                             effective_start_url.clone(),
                         )
                         .await
@@ -475,7 +496,7 @@ impl ProfileManager {
                             }
                         }
                     }
-                    if options.enable_cdp || needs_cdp_stealth {
+                    if options.enable_cdp || needs_cdp_guard {
                         ws_endpoint = Some(endpoints.browser_ws_url);
                     }
                 }
@@ -590,4 +611,44 @@ fn rand_seed() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1);
     nanos ^ seq.wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+fn seed_browser_preferences(user_data_dir: &Path, fp: &FingerprintConfig) -> Result<()> {
+    let default_dir = user_data_dir.join("Default");
+    std::fs::create_dir_all(&default_dir)?;
+    let prefs_path = default_dir.join("Preferences");
+
+    let mut root: serde_json::Value = if prefs_path.exists() {
+        std::fs::read_to_string(&prefs_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+
+    let langs_csv = if fp.languages.is_empty() {
+        "en-US,en".to_string()
+    } else {
+        fp.languages.join(",")
+    };
+    let primary = fp.languages.first().cloned().unwrap_or_else(|| "en-US".to_string());
+
+    if let Some(obj) = root.as_object_mut() {
+        let intl = obj
+            .entry("intl")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(intl_obj) = intl.as_object_mut() {
+            intl_obj.insert("accept_languages".to_string(), serde_json::json!(langs_csv));
+            intl_obj.insert("selected_languages".to_string(), serde_json::json!(langs_csv));
+            intl_obj.insert("app_locale".to_string(), serde_json::json!(primary));
+        }
+    }
+
+    std::fs::write(&prefs_path, serde_json::to_string(&root).unwrap_or_default())?;
+    Ok(())
 }

@@ -6,7 +6,8 @@ pub mod profile;
 pub use crypto::SecretBox;
 pub use error::{Result, VeilError};
 pub use fingerprint::{
-    FingerprintConfig, FingerprintGenerator, GeoLocation, NoiseMode, OsType, WebRtcMode,
+    default_fonts_for, detect_host_windows_platform_version, FingerprintConfig,
+    FingerprintGenerator, GeoLocation, NoiseMode, OsType, StealthMode, WebRtcMode,
 };
 pub use profile::{
     builtin_templates, AddKernelRequest, CloneProfileRequest, CreateProfileRequest,

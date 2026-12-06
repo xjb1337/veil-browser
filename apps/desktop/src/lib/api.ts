@@ -7,6 +7,7 @@ import type {
   DetectedProxy,
   FingerprintConfig,
   GeoProbeResult,
+  KernelDownloadStatus,
   KernelEntry,
   OsType,
   Profile,
@@ -228,5 +229,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ name: name ?? null }),
     });
+  },
+
+  async startCftDownload(): Promise<KernelDownloadStatus> {
+    if (isTauri()) return invoke<KernelDownloadStatus>("start_cft_download");
+    return httpJson<KernelDownloadStatus>("/kernels/download-cft", {
+      method: "POST",
+    });
+  },
+
+  async getCftDownloadStatus(): Promise<KernelDownloadStatus> {
+    if (isTauri()) return invoke<KernelDownloadStatus>("get_cft_download_status");
+    return httpJson<KernelDownloadStatus>("/kernels/download-status");
   },
 };

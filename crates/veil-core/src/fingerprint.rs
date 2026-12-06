@@ -44,6 +44,19 @@ impl Default for NoiseMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StealthMode {
+    Native,
+    Spoofed,
+}
+
+impl Default for StealthMode {
+    fn default() -> Self {
+        Self::Native
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeoLocation {
     pub latitude: f64,
@@ -73,6 +86,8 @@ pub struct FingerprintConfig {
     pub audio_mode: NoiseMode,
     pub client_rects_mode: NoiseMode,
     pub webrtc_mode: WebRtcMode,
+    #[serde(default)]
+    pub stealth_mode: StealthMode,
     pub fonts: Vec<String>,
 }
 
@@ -149,13 +164,25 @@ const MAC_RESOLUTIONS: &[(u32, u32)] = &[
 
 const WIN_FONTS: &[&str] = &[
     "Arial",
+    "Bahnschrift",
     "Calibri",
     "Cambria",
+    "Candara",
+    "Comic Sans MS",
     "Consolas",
+    "Constantia",
+    "Corbel",
     "Courier New",
     "Georgia",
-    "Microsoft YaHei",
+    "Impact",
+    "Lucida Console",
+    "Sans Serif Collection",
+    "Segoe Fluent Icons",
     "Segoe UI",
+    "Segoe UI Emoji",
+    "Segoe UI Historic",
+    "Segoe UI Symbol",
+    "Segoe UI Variable",
     "Tahoma",
     "Times New Roman",
     "Trebuchet MS",
@@ -172,7 +199,7 @@ const MAC_FONTS: &[&str] = &[
     "Helvetica",
     "Helvetica Neue",
     "Menlo",
-    "PingFang SC",
+    "Monaco",
     "SF Pro Display",
     "Times New Roman",
 ];
@@ -190,6 +217,76 @@ const LINUX_FONTS: &[&str] = &[
     "Ubuntu",
 ];
 
+/// Return clean OS-consistent fonts without leaking CJK fonts unless target language is Chinese.
+pub fn default_fonts_for(os: OsType, primary_lang: &str) -> Vec<String> {
+    let mut base: Vec<String> = match os {
+        OsType::Windows => WIN_FONTS.iter().map(|s| (*s).to_string()).collect(),
+        OsType::MacOS => MAC_FONTS.iter().map(|s| (*s).to_string()).collect(),
+        OsType::Linux => LINUX_FONTS.iter().map(|s| (*s).to_string()).collect(),
+    };
+    if primary_lang.to_ascii_lowercase().starts_with("zh") {
+        match os {
+            OsType::Windows => {
+                base.push("Microsoft YaHei".to_string());
+                base.push("SimSun".to_string());
+            }
+            OsType::MacOS => {
+                base.push("PingFang SC".to_string());
+            }
+            OsType::Linux => {
+                base.push("Noto Sans CJK SC".to_string());
+            }
+        }
+    }
+    base
+}
+
+/// Detect the host Windows Client Hints `platformVersion` string (cached once per process).
+pub fn detect_host_windows_platform_version() -> &'static str {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<&'static str> = OnceLock::new();
+    CACHED.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if let Ok(output) = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "/v",
+                    "CurrentBuildNumber",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    for token in stdout.split_whitespace().rev() {
+                        if let Ok(build) = token.parse::<u32>() {
+                            if build >= 26100 {
+                                return "19.0.0";
+                            }
+                            if build >= 22621 {
+                                return "15.0.0";
+                            }
+                            if build >= 22000 {
+                                return "14.0.0";
+                            }
+                            return "10.0.0";
+                        }
+                    }
+                }
+            }
+            "15.0.0"
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "15.0.0"
+        }
+    })
+}
+
 pub struct FingerprintGenerator;
 
 impl FingerprintGenerator {
@@ -201,14 +298,14 @@ impl FingerprintGenerator {
 
         let (os_version, platform, user_agent, gpu, resolution, dpr, fonts) = match os {
             OsType::Windows => {
-                let win_ver = *["10.0.0", "15.0.0"].choose(&mut rng).unwrap_or(&"10.0.0");
+                let win_ver = detect_host_windows_platform_version();
                 let ua = format!(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
                 );
                 let gpu = WIN_GPUS.choose(&mut rng).unwrap();
                 let res = *RESOLUTIONS.choose(&mut rng).unwrap();
                 let dpr = *[1.0, 1.25, 1.5].choose(&mut rng).unwrap();
-                let fonts = WIN_FONTS.iter().map(|s| (*s).to_string()).collect();
+                let fonts = default_fonts_for(OsType::Windows, "en-US");
                 (
                     win_ver.to_string(),
                     "Win32".to_string(),
@@ -227,7 +324,7 @@ impl FingerprintGenerator {
                 let gpu = MAC_GPUS.choose(&mut rng).unwrap();
                 let res = *MAC_RESOLUTIONS.choose(&mut rng).unwrap();
                 let dpr = 2.0;
-                let fonts = MAC_FONTS.iter().map(|s| (*s).to_string()).collect();
+                let fonts = default_fonts_for(OsType::MacOS, "en-US");
                 (
                     mac_ver.to_string(),
                     "MacIntel".to_string(),
@@ -246,7 +343,7 @@ impl FingerprintGenerator {
                 let gpu = LINUX_GPUS.choose(&mut rng).unwrap();
                 let res = *RESOLUTIONS.choose(&mut rng).unwrap();
                 let dpr = *[1.0, 1.25].choose(&mut rng).unwrap();
-                let fonts = LINUX_FONTS.iter().map(|s| (*s).to_string()).collect();
+                let fonts = default_fonts_for(OsType::Linux, "en-US");
                 (
                     linux_ver.to_string(),
                     "Linux x86_64".to_string(),
@@ -260,7 +357,7 @@ impl FingerprintGenerator {
         };
 
         let hardware_concurrency = *[4u8, 8, 12, 16].choose(&mut rng).unwrap();
-        let device_memory = *[4u8, 8, 16].choose(&mut rng).unwrap();
+        let device_memory = *[4u8, 8].choose(&mut rng).unwrap();
         // Consume one rng draw so subtle future additions don't bias current fields.
         let _: u32 = rng.gen();
 
@@ -285,6 +382,7 @@ impl FingerprintGenerator {
             audio_mode: NoiseMode::Noise,
             client_rects_mode: NoiseMode::Noise,
             webrtc_mode: WebRtcMode::Disabled,
+            stealth_mode: StealthMode::Native,
             fonts,
         }
     }
@@ -386,5 +484,28 @@ mod tests {
         fp.webgl_renderer = "ANGLE (Apple, Apple M2)".to_string();
         let warnings = FingerprintGenerator::validate_consistency(&fp);
         assert!(warnings.len() >= 2);
+    }
+
+    #[test]
+    fn generated_device_memory_respects_spec_cap() {
+        for seed in 1..=50 {
+            for os in [OsType::Windows, OsType::MacOS, OsType::Linux] {
+                let fp = FingerprintGenerator::generate(seed, os, 158);
+                assert!(fp.device_memory <= 8, "device_memory exceeded 8GB cap for seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn stealth_mode_defaults_to_native_and_deserializes_legacy_json() {
+        let fp = FingerprintGenerator::generate(123, OsType::Windows, 158);
+        assert_eq!(fp.stealth_mode, StealthMode::Native);
+        let ver = detect_host_windows_platform_version();
+        assert!(["10.0.0", "14.0.0", "15.0.0", "19.0.0"].contains(&ver));
+
+        let mut val = serde_json::to_value(&fp).unwrap();
+        val.as_object_mut().unwrap().remove("stealth_mode");
+        let restored: FingerprintConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(restored.stealth_mode, StealthMode::Native);
     }
 }

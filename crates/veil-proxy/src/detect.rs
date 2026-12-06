@@ -97,7 +97,7 @@ fn parse_host_port_with_protocol(input: &str, protocol: ProxyProtocol) -> Option
         port,
         username: None,
         password: None,
-        sync_geo: true,
+        sync_geo: false,
     })
 }
 
@@ -200,7 +200,7 @@ async fn scan_common_local_ports() -> Vec<DetectedProxy> {
                         port,
                         username: None,
                         password: None,
-                        sync_geo: true,
+                        sync_geo: false,
                     },
                 ))
             } else {

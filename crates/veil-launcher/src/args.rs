@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use veil_core::{KernelKind, Profile, ProxyProtocol, StartProfileOptions, WebRtcMode};
+use veil_core::{KernelKind, Profile, ProxyProtocol, StartProfileOptions, StealthMode, WebRtcMode};
 
 pub struct LaunchArgsInput<'a> {
     pub profile: &'a Profile,
@@ -71,13 +71,18 @@ pub fn build_launch_args(input: LaunchArgsInput<'_>) -> Vec<String> {
             ));
         }
         KernelKind::ChromiumForTesting => {
-            let mut ext_paths = vec![input.runtime_ext_dir.display().to_string()];
+            let mut ext_paths = Vec::new();
+            if fp.stealth_mode == StealthMode::Spoofed {
+                ext_paths.push(input.runtime_ext_dir.display().to_string());
+            }
             for ext in &input.profile.extensions {
                 if !ext.trim().is_empty() {
                     ext_paths.push(ext.trim().to_string());
                 }
             }
-            args.push(format!("--load-extension={}", ext_paths.join(",")));
+            if !ext_paths.is_empty() {
+                args.push(format!("--load-extension={}", ext_paths.join(",")));
+            }
         }
         KernelKind::StandardChrome => {
             // Branded Chrome 137+ disables --load-extension; stealth injection runs through CDP.

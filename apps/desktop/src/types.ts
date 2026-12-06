@@ -1,6 +1,7 @@
 export type OsType = "windows" | "mac_os" | "linux";
 export type WebRtcMode = "disabled" | "altered" | "real";
 export type NoiseMode = "noise" | "off";
+export type StealthMode = "native" | "spoofed";
 export type ProxyProtocol = "direct" | "http" | "https" | "socks5";
 export type KernelKind = "standard_chrome" | "chromium_for_testing" | "patched_chromium";
 
@@ -31,6 +32,7 @@ export interface FingerprintConfig {
   audio_mode: NoiseMode;
   client_rects_mode: NoiseMode;
   webrtc_mode: WebRtcMode;
+  stealth_mode: StealthMode;
   fonts: string[];
 }
 
@@ -191,4 +193,23 @@ export interface UpdateTemplateRequest {
   proxy?: ProxyConfig;
   kernel_id?: string | null;
   start_url?: string | null;
+}
+
+export type DownloadState =
+  | "idle"
+  | "fetching_meta"
+  | "downloading"
+  | "extracting"
+  | "done"
+  | "error";
+
+export interface KernelDownloadStatus {
+  state: DownloadState;
+  version: string;
+  source: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number;
+  message: string;
+  kernel_id: string | null;
 }

@@ -32,7 +32,7 @@ const DEFAULT_PROXY: ProxyConfig = {
   port: 0,
   username: null,
   password: null,
-  sync_geo: true,
+  sync_geo: false,
 };
 
 export function TemplateModal({

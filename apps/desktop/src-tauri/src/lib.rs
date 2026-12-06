@@ -11,7 +11,7 @@ use veil_core::{
     ProfileWithStatus, ProxyConfig, RuntimeProfileStatus, StartProfileOptions,
     UpdateProfileRequest, UpdateTemplateRequest,
 };
-use veil_launcher::ProfileManager;
+use veil_launcher::{KernelDownloadStatus, ProfileManager};
 use veil_storage::{default_data_dir, Storage};
 
 pub struct AppContext {
@@ -203,6 +203,18 @@ async fn delete_kernel(ctx: State<'_, AppContext>, id: String) -> Result<(), Str
     ctx.manager.delete_kernel(&id).map_err(map_err)
 }
 
+#[tauri::command]
+async fn start_cft_download(ctx: State<'_, AppContext>) -> Result<KernelDownloadStatus, String> {
+    ctx.manager.start_cft_download().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn get_cft_download_status(
+    ctx: State<'_, AppContext>,
+) -> Result<KernelDownloadStatus, String> {
+    Ok(ctx.manager.get_cft_download_status().await)
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -261,6 +273,8 @@ pub fn run() {
             rescan_kernels,
             set_default_kernel,
             delete_kernel,
+            start_cft_download,
+            get_cft_download_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Veil Browser desktop application");

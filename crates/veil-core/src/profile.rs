@@ -32,12 +32,8 @@ pub struct ProxyConfig {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sync_geo: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for ProxyConfig {
@@ -48,7 +44,7 @@ impl Default for ProxyConfig {
             port: 0,
             username: None,
             password: None,
-            sync_geo: true,
+            sync_geo: false,
         }
     }
 }

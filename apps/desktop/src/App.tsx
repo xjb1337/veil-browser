@@ -326,6 +326,11 @@ export function App() {
             onAddKernel={handleAddKernel}
             onSetDefault={handleSetDefaultKernel}
             onDelete={handleDeleteKernel}
+            onReloadKernels={async () => {
+              const list = await api.listKernels();
+              setKernels(list);
+              pushToast("success", "已加载新安装的内核");
+            }}
           />
         )}
       </main>

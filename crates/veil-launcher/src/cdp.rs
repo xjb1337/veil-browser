@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -9,7 +10,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 use veil_core::{FingerprintConfig, OsType, Result, VeilError};
-use veil_stealth::build_stealth_script;
+use veil_stealth::{build_stealth_script, build_worker_stealth_script};
 
 #[derive(Debug, Clone)]
 pub struct CdpEndpoints {
@@ -97,6 +98,17 @@ fn build_user_agent_metadata(fp: &FingerprintConfig) -> Value {
         OsType::Linux => ("Linux", "x86"),
     };
 
+    let platform_version = if fp.os == OsType::Windows && cfg!(target_os = "windows") {
+        let host_ver = veil_core::detect_host_windows_platform_version();
+        if host_ver != "10.0.0" && fp.os_version == "10.0.0" {
+            host_ver
+        } else {
+            fp.os_version.as_str()
+        }
+    } else {
+        fp.os_version.as_str()
+    };
+
     json!({
         "brands": [
             { "brand": "Chromium", "version": major },
@@ -109,7 +121,7 @@ fn build_user_agent_metadata(fp: &FingerprintConfig) -> Value {
             { "brand": "Not_A Brand", "version": "24.0.0.0" }
         ],
         "platform": platform_name,
-        "platformVersion": &fp.os_version,
+        "platformVersion": platform_version,
         "architecture": arch,
         "model": "",
         "mobile": false,
@@ -141,28 +153,14 @@ async fn send_flat_cmd(
         .map_err(|e| VeilError::Launcher(format!("CDP send {method} failed: {e}")))
 }
 
-async fn apply_to_session(
+async fn apply_emulation_overrides(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     next_id: &mut u64,
     session_id: &str,
     fp: &FingerprintConfig,
-    script: &str,
-    resume_debugger: bool,
-    navigate_to: Option<&str>,
 ) -> Result<()> {
-    // Note: Page.enable does NOT trigger Runtime.enable automation leaks.
-    send_flat_cmd(ws, next_id, Some(session_id), "Page.enable", json!({})).await?;
-    send_flat_cmd(
-        ws,
-        next_id,
-        Some(session_id),
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({ "source": script }),
-    )
-    .await?;
-
     let accept_lang = if fp.languages.is_empty() {
         "en-US,en".to_string()
     } else {
@@ -219,6 +217,58 @@ async fn apply_to_session(
         .await?;
     }
 
+    send_flat_cmd(
+        ws,
+        next_id,
+        Some(session_id),
+        "Emulation.setHardwareConcurrencyOverride",
+        json!({ "hardwareConcurrency": fp.hardware_concurrency }),
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn apply_to_page_or_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    next_id: &mut u64,
+    session_id: &str,
+    fp: &FingerprintConfig,
+    script: &str,
+    inject_js: bool,
+    resume_debugger: bool,
+    navigate_to: Option<&str>,
+) -> Result<()> {
+    // Enable Page domain + nested autoAttach (covers child iframes and Web Workers) without Runtime.enable.
+    send_flat_cmd(ws, next_id, Some(session_id), "Page.enable", json!({})).await?;
+    if inject_js && !script.is_empty() {
+        send_flat_cmd(
+            ws,
+            next_id,
+            Some(session_id),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": script, "runImmediately": navigate_to.is_none() }),
+        )
+        .await?;
+    }
+
+    apply_emulation_overrides(ws, next_id, session_id, fp).await?;
+
+    send_flat_cmd(
+        ws,
+        next_id,
+        Some(session_id),
+        "Target.setAutoAttach",
+        json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true
+        }),
+    )
+    .await?;
+
     if resume_debugger {
         send_flat_cmd(
             ws,
@@ -246,10 +296,11 @@ async fn apply_to_session(
 
 /// Keep a persistent browser-level CDP session alive so Emulation overrides and
 /// `Page.addScriptToEvaluateOnNewDocument` remain active across the browser lifetime
-/// and automatically apply to every newly opened tab without ever calling `Runtime.enable`.
+/// and automatically apply to every new tab, iframe, and Web Worker without calling `Runtime.enable`.
 pub async fn spawn_cdp_stealth_guard(
     browser_ws_url: &str,
     fp: FingerprintConfig,
+    inject_js_via_cdp: bool,
     initial_navigate_url: Option<String>,
 ) -> Result<CdpGuardHandle> {
     let (mut ws, _) = connect_async(browser_ws_url)
@@ -257,9 +308,10 @@ pub async fn spawn_cdp_stealth_guard(
         .map_err(|e| VeilError::Launcher(format!("failed to connect browser CDP ws: {e}")))?;
 
     let script = build_stealth_script(&fp);
+    let worker_script = build_worker_stealth_script(&fp);
     let mut next_id = 0u64;
 
-    // Enable auto-attach with flatten=true so all existing and future page targets get attached.
+    // Auto-attach all existing and newly created targets with waitForDebuggerOnStart=true.
     send_flat_cmd(
         &mut ws,
         &mut next_id,
@@ -281,6 +333,7 @@ pub async fn spawn_cdp_stealth_guard(
         let mut ready_tx = Some(ready_tx);
         let mut navigated_initial = false;
         let mut last_nav_cmd_id: Option<u64> = None;
+        let mut applied_sessions: HashSet<String> = HashSet::new();
 
         loop {
             tokio::select! {
@@ -296,35 +349,95 @@ pub async fn spawn_cdp_stealth_guard(
                             };
 
                             if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
+                                if method == "Target.detachedFromTarget" {
+                                    if let Some(sid) = val["params"]["sessionId"].as_str() {
+                                        applied_sessions.remove(sid);
+                                    }
+                                    continue;
+                                }
                                 if method == "Target.attachedToTarget" {
                                     let params = &val["params"];
                                     let session_id = params["sessionId"].as_str().unwrap_or("");
                                     let target_type = params["targetInfo"]["type"].as_str().unwrap_or("");
                                     let waiting = params["waitingForDebugger"].as_bool().unwrap_or(false);
 
-                                    if target_type == "page" && !session_id.is_empty() {
-                                        let nav = if !navigated_initial {
+                                    if session_id.is_empty() {
+                                        continue;
+                                    }
+                                    if !applied_sessions.insert(session_id.to_string()) {
+                                        if waiting {
+                                            let _ = send_flat_cmd(
+                                                &mut ws,
+                                                &mut next_id,
+                                                Some(session_id),
+                                                "Runtime.runIfWaitingForDebugger",
+                                                json!({}),
+                                            ).await;
+                                        }
+                                        continue;
+                                    }
+
+                                    if target_type == "page" || target_type == "iframe" {
+                                        let is_first_page = target_type == "page" && !navigated_initial;
+                                        let nav = if is_first_page {
                                             navigated_initial = true;
                                             initial_navigate_url.as_deref()
                                         } else {
                                             None
                                         };
-                                        if let Err(err) = apply_to_session(
+                                        if let Err(err) = apply_to_page_or_frame(
                                             &mut ws,
                                             &mut next_id,
                                             session_id,
                                             &fp,
                                             &script,
+                                            inject_js_via_cdp,
                                             waiting,
                                             nav,
                                         ).await {
-                                            warn!("failed to apply stealth to CDP target: {err}");
+                                            warn!("failed to apply stealth to CDP {target_type}: {err}");
                                         } else if nav.is_some() {
                                             last_nav_cmd_id = Some(next_id);
-                                        } else if last_nav_cmd_id.is_none() {
+                                        } else if last_nav_cmd_id.is_none() && target_type == "page" {
                                             last_nav_cmd_id = Some(next_id);
                                         }
-                                    } else if waiting && !session_id.is_empty() {
+                                    } else if matches!(target_type, "worker" | "service_worker" | "shared_worker") {
+                                        if let Err(err) = apply_emulation_overrides(&mut ws, &mut next_id, session_id, &fp).await {
+                                            warn!("failed to apply emulation overrides to CDP {target_type}: {err}");
+                                        }
+                                        let _ = send_flat_cmd(
+                                            &mut ws,
+                                            &mut next_id,
+                                            Some(session_id),
+                                            "Target.setAutoAttach",
+                                            json!({
+                                                "autoAttach": true,
+                                                "waitForDebuggerOnStart": true,
+                                                "flatten": true
+                                            }),
+                                        ).await;
+                                        if !worker_script.is_empty() {
+                                            let _ = send_flat_cmd(
+                                                &mut ws,
+                                                &mut next_id,
+                                                Some(session_id),
+                                                "Runtime.evaluate",
+                                                json!({
+                                                    "expression": &worker_script,
+                                                    "silent": true
+                                                }),
+                                            ).await;
+                                        }
+                                        if waiting {
+                                            let _ = send_flat_cmd(
+                                                &mut ws,
+                                                &mut next_id,
+                                                Some(session_id),
+                                                "Runtime.runIfWaitingForDebugger",
+                                                json!({}),
+                                            ).await;
+                                        }
+                                    } else if waiting {
                                         let _ = send_flat_cmd(
                                             &mut ws,
                                             &mut next_id,
@@ -368,11 +481,8 @@ pub async fn spawn_cdp_stealth_guard(
             shutdown_tx: Some(shutdown_tx),
         }),
         Ok(Ok(Err(e))) => Err(e),
-        _ => {
-            // Even if initial ready timed out (e.g., no page yet), keep guard alive unless killed
-            Ok(CdpGuardHandle {
-                shutdown_tx: Some(shutdown_tx),
-            })
-        }
+        _ => Ok(CdpGuardHandle {
+            shutdown_tx: Some(shutdown_tx),
+        }),
     }
 }

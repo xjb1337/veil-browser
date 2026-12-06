@@ -21,6 +21,7 @@ import type {
   ProfileWithStatus,
   ProxyConfig,
   ProxyProtocol,
+  StealthMode,
   UpdateProfileRequest,
   WebRtcMode,
 } from "../types";
@@ -46,7 +47,7 @@ const DEFAULT_PROXY: ProxyConfig = {
   port: 0,
   username: null,
   password: null,
-  sync_geo: true,
+  sync_geo: false,
 };
 
 export function ProfileModal({
@@ -126,7 +127,10 @@ export function ProfileModal({
         setKernelId(editing.kernel_id ?? "");
         setProxy({ ...editing.proxy });
         setProxyMode(editing.proxy.protocol === "direct" ? "direct" : "manual");
-        setFp({ ...editing.fingerprint });
+        setFp({
+          ...editing.fingerprint,
+          stealth_mode: editing.fingerprint.stealth_mode ?? "native",
+        });
       } else if (initialTemplate) {
         setName(`${initialTemplate.name} #${Math.floor(Math.random() * 900 + 100)}`);
         applyTemplateValues(initialTemplate);
@@ -199,6 +203,7 @@ export function ProfileModal({
             timezone: prev.timezone,
             languages: prev.languages,
             geolocation: prev.geolocation,
+            stealth_mode: prev.stealth_mode ?? "native",
           }
         : res.fingerprint
     );
@@ -695,6 +700,20 @@ export function ProfileModal({
               </div>
             )}
 
+            {proxy.protocol !== "direct" && (
+              <label className="inline-flex items-center gap-2 text-[11px] text-[#8a8f98] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={proxy.sync_geo}
+                  onChange={(e) =>
+                    setProxy({ ...proxy, sync_geo: e.target.checked })
+                  }
+                  className="accent-[#5e6ad2] rounded"
+                />
+                <span>启动时自动按出口 IP 覆盖时区与语言（默认以当前配置为准）</span>
+              </label>
+            )}
+
             {probeMsg && (
               <div className="font-mono-code text-[11px] text-[#27a644]">
                 {probeMsg}
@@ -763,7 +782,7 @@ export function ProfileModal({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <label className="flex flex-col gap-1 text-[11px] text-[#8a8f98]">
                   <span>WebRTC 策略</span>
                   <select
@@ -780,33 +799,65 @@ export function ProfileModal({
                 </label>
 
                 <label className="flex flex-col gap-1 text-[11px] text-[#8a8f98]">
-                  <span>Canvas 噪声</span>
+                  <span>伪装模式</span>
                   <select
-                    value={fp.canvas_mode}
+                    value={fp.stealth_mode ?? "native"}
                     onChange={(e) =>
-                      setFp({ ...fp, canvas_mode: e.target.value as NoiseMode })
+                      setFp({ ...fp, stealth_mode: e.target.value as StealthMode })
                     }
                     className="veil-input"
                   >
-                    <option value="noise">确定性微扰</option>
-                    <option value="off">关闭</option>
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1 text-[11px] text-[#8a8f98]">
-                  <span>Audio 噪声</span>
-                  <select
-                    value={fp.audio_mode}
-                    onChange={(e) =>
-                      setFp({ ...fp, audio_mode: e.target.value as NoiseMode })
-                    }
-                    className="veil-input"
-                  >
-                    <option value="noise">确定性微扰</option>
-                    <option value="off">关闭</option>
+                    <option value="native">原生防篡改（推荐）</option>
+                    <option value="spoofed">深度硬件伪装</option>
                   </select>
                 </label>
               </div>
+
+              {(fp.stealth_mode ?? "native") === "spoofed" && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <label className="flex flex-col gap-1 text-[11px] text-[#8a8f98]">
+                    <span>Canvas 噪声</span>
+                    <select
+                      value={fp.canvas_mode}
+                      onChange={(e) =>
+                        setFp({ ...fp, canvas_mode: e.target.value as NoiseMode })
+                      }
+                      className="veil-input"
+                    >
+                      <option value="noise">确定性微扰</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </label>
+
+                  <label className="flex flex-col gap-1 text-[11px] text-[#8a8f98]">
+                    <span>Audio 噪声</span>
+                    <select
+                      value={fp.audio_mode}
+                      onChange={(e) =>
+                        setFp({ ...fp, audio_mode: e.target.value as NoiseMode })
+                      }
+                      className="veil-input"
+                    >
+                      <option value="noise">确定性微扰</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </label>
+
+                  <label className="flex flex-col gap-1 text-[11px] text-[#8a8f98]">
+                    <span>ClientRects 噪声</span>
+                    <select
+                      value={fp.client_rects_mode}
+                      onChange={(e) =>
+                        setFp({ ...fp, client_rects_mode: e.target.value as NoiseMode })
+                      }
+                      className="veil-input"
+                    >
+                      <option value="noise">确定性微扰</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </label>
+                </div>
+              )}
 
               <div
                 className="p-2.5 rounded-lg border font-mono-code text-[11px] text-[#8a8f98] flex flex-col gap-1"

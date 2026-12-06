@@ -13,7 +13,7 @@ use veil_core::{
     ProfileTemplate, ProfileWithStatus, ProxyConfig, Result, RuntimeProfileStatus,
     StartProfileOptions, UpdateProfileRequest, UpdateTemplateRequest, VeilError,
 };
-use veil_launcher::ProfileManager;
+use veil_launcher::{KernelDownloadStatus, ProfileManager};
 
 use crate::dto::{
     ApiError, GenerateFingerprintBody, GenerateFingerprintResponse, HealthResponse,
@@ -57,6 +57,8 @@ pub fn build_router(manager: Arc<ProfileManager>) -> Router {
         .route("/api/v1/proxies/import", post(import_proxies))
         .route("/api/v1/kernels", get(list_kernels).post(add_kernel))
         .route("/api/v1/kernels/rescan", post(rescan_kernels))
+        .route("/api/v1/kernels/download-cft", post(start_cft_download))
+        .route("/api/v1/kernels/download-status", get(get_cft_download_status))
         .route("/api/v1/kernels/{id}/default", post(set_default_kernel))
         .route("/api/v1/kernels/{id}", delete(delete_kernel))
         .layer(cors)
@@ -270,4 +272,15 @@ async fn delete_kernel(
 ) -> std::result::Result<StatusCode, ApiError> {
     state.manager.delete_kernel(&id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn start_cft_download(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<KernelDownloadStatus>, ApiError> {
+    let status = state.manager.start_cft_download().await?;
+    Ok(Json(status))
+}
+
+async fn get_cft_download_status(State(state): State<AppState>) -> Json<KernelDownloadStatus> {
+    Json(state.manager.get_cft_download_status().await)
 }

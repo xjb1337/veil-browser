@@ -76,7 +76,7 @@ pub fn parse_proxy_url(raw: &str) -> Option<ProxyConfig> {
         port,
         username,
         password,
-        sync_geo: true,
+        sync_geo: false,
     })
 }
 
@@ -110,7 +110,7 @@ fn parse_single_line_proxy(line: &str) -> Option<ProxyConfig> {
             port,
             username: u,
             password: p,
-            sync_geo: true,
+            sync_geo: false,
         });
     }
 
@@ -128,7 +128,7 @@ fn parse_single_line_proxy(line: &str) -> Option<ProxyConfig> {
                         port,
                         username: cols.get(3).map(|s| s.to_string()).filter(|s| !s.is_empty()),
                         password: cols.get(4).map(|s| s.to_string()).filter(|s| !s.is_empty()),
-                        sync_geo: true,
+                        sync_geo: false,
                     });
                 }
             }
@@ -143,7 +143,7 @@ fn parse_single_line_proxy(line: &str) -> Option<ProxyConfig> {
                         port,
                         username: cols.get(2).map(|s| s.to_string()).filter(|s| !s.is_empty()),
                         password: cols.get(3).map(|s| s.to_string()).filter(|s| !s.is_empty()),
-                        sync_geo: true,
+                        sync_geo: false,
                     });
                 }
             }
@@ -166,7 +166,7 @@ fn parse_single_line_proxy(line: &str) -> Option<ProxyConfig> {
                 port,
                 username: None,
                 password: None,
-                sync_geo: true,
+                sync_geo: false,
             })
         }
         4 => {
@@ -181,7 +181,7 @@ fn parse_single_line_proxy(line: &str) -> Option<ProxyConfig> {
                 port,
                 username: Some(parts[2].trim().to_string()).filter(|s| !s.is_empty()),
                 password: Some(parts[3].trim().to_string()).filter(|s| !s.is_empty()),
-                sync_geo: true,
+                sync_geo: false,
             })
         }
         _ => None,
@@ -233,7 +233,7 @@ fn parse_json_object_proxy(obj: &serde_json::Map<String, Value>, default_source:
             port,
             username,
             password,
-            sync_geo: true,
+            sync_geo: false,
         };
         let label = obj
             .get("name")
@@ -289,7 +289,7 @@ fn parse_json_config(content: &str) -> Vec<DetectedProxy> {
                                 port,
                                 username: None,
                                 password: None,
-                                sync_geo: true,
+                                sync_geo: false,
                             };
                             let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("sing-box inbound");
                             out.push(DetectedProxy {
@@ -386,7 +386,7 @@ fn parse_clash_inline_map(raw: &str) -> Option<DetectedProxy> {
         port,
         username,
         password,
-        sync_geo: true,
+        sync_geo: false,
     };
     let label = if name.is_empty() {
         cfg.display_endpoint()
@@ -429,7 +429,7 @@ fn parse_clash_yaml(content: &str) -> Vec<DetectedProxy> {
                 port: *port,
                 username: user.clone(),
                 password: pass.clone(),
-                sync_geo: true,
+                sync_geo: false,
             };
             let label = if name.is_empty() {
                 cfg.display_endpoint()
@@ -484,7 +484,7 @@ fn parse_clash_yaml(content: &str) -> Vec<DetectedProxy> {
                                 port: p,
                                 username: None,
                                 password: None,
-                                sync_geo: true,
+                                sync_geo: false,
                             };
                             out.push(DetectedProxy {
                                 label: format!("{label_prefix} ({})", cfg.display_endpoint()),

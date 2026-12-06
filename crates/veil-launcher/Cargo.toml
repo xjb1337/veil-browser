@@ -18,3 +18,4 @@ veil-core = { path = "../veil-core" }
 veil-proxy = { path = "../veil-proxy" }
 veil-stealth = { path = "../veil-stealth" }
 veil-storage = { path = "../veil-storage" }
+zip.workspace = true
