@@ -1,0 +1,25 @@
+[package]
+name = "veil-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "veil_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+veil-api = { path = "../../../crates/veil-api" }
+veil-core = { path = "../../../crates/veil-core" }
+veil-launcher = { path = "../../../crates/veil-launcher" }
+veil-storage = { path = "../../../crates/veil-storage" }

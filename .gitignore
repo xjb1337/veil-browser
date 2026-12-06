@@ -1,0 +1,11 @@
+/target
+**/node_modules
+**/dist
+.codegraph/
+*.db
+*.db-wal
+*.db-shm
+data/
+.env
+master.key
+apps/desktop/src-tauri/gen/

@@ -1,0 +1,274 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use serde::Serialize;
+use tauri::{Manager, RunEvent, State};
+use uuid::Uuid;
+use veil_api::spawn_api_server;
+use veil_core::{
+    AddKernelRequest, CreateProfileRequest, CreateTemplateRequest, DetectedProxy,
+    FingerprintConfig, GeoProbeResult, KernelEntry, OsType, Profile, ProfileTemplate,
+    ProfileWithStatus, ProxyConfig, RuntimeProfileStatus, StartProfileOptions,
+    UpdateProfileRequest, UpdateTemplateRequest,
+};
+use veil_launcher::ProfileManager;
+use veil_storage::{default_data_dir, Storage};
+
+pub struct AppContext {
+    pub manager: Arc<ProfileManager>,
+    pub api_addr: String,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApiInfo {
+    pub api_url: String,
+    pub data_dir: String,
+    pub running_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeneratedFingerprintResult {
+    pub fingerprint: FingerprintConfig,
+    pub warnings: Vec<String>,
+}
+
+fn map_err<E: std::fmt::Display>(err: E) -> String {
+    err.to_string()
+}
+
+#[tauri::command]
+async fn get_api_info(ctx: State<'_, AppContext>) -> Result<ApiInfo, String> {
+    Ok(ApiInfo {
+        api_url: format!("http://{}", ctx.api_addr),
+        data_dir: ctx.data_dir.clone(),
+        running_count: ctx.manager.running_count().await,
+    })
+}
+
+#[tauri::command]
+async fn list_profiles(ctx: State<'_, AppContext>) -> Result<Vec<ProfileWithStatus>, String> {
+    ctx.manager.list_profiles().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn create_profile(
+    ctx: State<'_, AppContext>,
+    req: CreateProfileRequest,
+) -> Result<Profile, String> {
+    ctx.manager.create_profile(req).map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_profile(
+    ctx: State<'_, AppContext>,
+    id: Uuid,
+    patch: UpdateProfileRequest,
+) -> Result<Profile, String> {
+    ctx.manager.update_profile(id, patch).await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_profile(ctx: State<'_, AppContext>, id: Uuid) -> Result<(), String> {
+    ctx.manager.delete_profile(id).await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn start_profile(
+    ctx: State<'_, AppContext>,
+    id: Uuid,
+    options: Option<StartProfileOptions>,
+) -> Result<RuntimeProfileStatus, String> {
+    ctx.manager
+        .start_profile(id, options.unwrap_or_default())
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn stop_profile(ctx: State<'_, AppContext>, id: Uuid) -> Result<(), String> {
+    ctx.manager.stop_profile(id).await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn clone_profile(
+    ctx: State<'_, AppContext>,
+    id: Uuid,
+    name: Option<String>,
+) -> Result<Profile, String> {
+    ctx.manager.clone_profile(id, name).map_err(map_err)
+}
+
+#[tauri::command]
+async fn list_templates(ctx: State<'_, AppContext>) -> Result<Vec<ProfileTemplate>, String> {
+    ctx.manager.list_templates().map_err(map_err)
+}
+
+#[tauri::command]
+async fn create_template(
+    ctx: State<'_, AppContext>,
+    req: CreateTemplateRequest,
+) -> Result<ProfileTemplate, String> {
+    ctx.manager.create_template(req).map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_template(
+    ctx: State<'_, AppContext>,
+    id: String,
+    patch: UpdateTemplateRequest,
+) -> Result<ProfileTemplate, String> {
+    ctx.manager.update_template(&id, patch).map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_template(ctx: State<'_, AppContext>, id: String) -> Result<(), String> {
+    ctx.manager.delete_template(&id).map_err(map_err)
+}
+
+#[tauri::command]
+async fn create_profile_from_template(
+    ctx: State<'_, AppContext>,
+    template_id: String,
+    name: Option<String>,
+) -> Result<Profile, String> {
+    ctx.manager
+        .create_profile_from_template(&template_id, name)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn generate_fingerprint(
+    ctx: State<'_, AppContext>,
+    seed: Option<u64>,
+    os: Option<OsType>,
+    browser_major: Option<u32>,
+) -> Result<GeneratedFingerprintResult, String> {
+    let (fingerprint, warnings) = ctx.manager.generate_fingerprint(seed, os, browser_major);
+    Ok(GeneratedFingerprintResult {
+        fingerprint,
+        warnings,
+    })
+}
+
+#[tauri::command]
+async fn probe_proxy(
+    ctx: State<'_, AppContext>,
+    proxy: ProxyConfig,
+) -> Result<GeoProbeResult, String> {
+    ctx.manager.probe_proxy(&proxy).await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn detect_local_proxies(ctx: State<'_, AppContext>) -> Result<Vec<DetectedProxy>, String> {
+    Ok(ctx.manager.detect_local_proxies().await)
+}
+
+#[tauri::command]
+async fn import_proxies(
+    ctx: State<'_, AppContext>,
+    content: String,
+    filename: Option<String>,
+) -> Result<Vec<DetectedProxy>, String> {
+    ctx.manager
+        .import_proxies(&content, filename.as_deref())
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn list_kernels(ctx: State<'_, AppContext>) -> Result<Vec<KernelEntry>, String> {
+    ctx.manager.ensure_kernels_discovered().map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_kernel(
+    ctx: State<'_, AppContext>,
+    req: AddKernelRequest,
+) -> Result<KernelEntry, String> {
+    ctx.manager.add_kernel(req).map_err(map_err)
+}
+
+#[tauri::command]
+async fn rescan_kernels(ctx: State<'_, AppContext>) -> Result<Vec<KernelEntry>, String> {
+    ctx.manager.rescan_kernels().map_err(map_err)
+}
+
+#[tauri::command]
+async fn set_default_kernel(ctx: State<'_, AppContext>, id: String) -> Result<(), String> {
+    ctx.manager.set_default_kernel(&id).map_err(map_err)
+}
+
+#[tauri::command]
+async fn delete_kernel(ctx: State<'_, AppContext>, id: String) -> Result<(), String> {
+    ctx.manager.delete_kernel(&id).map_err(map_err)
+}
+
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let data_dir = default_data_dir();
+    let storage = Storage::open(&data_dir).expect("failed to initialize Veil storage");
+    let manager = Arc::new(ProfileManager::new(storage));
+    let _ = manager.ensure_kernels_discovered();
+
+    let rt = tokio::runtime::Runtime::new().expect("failed to start Tokio runtime");
+    let preferred = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47890);
+    let bound_addr = rt.block_on(async {
+        match spawn_api_server(manager.clone(), preferred).await {
+            Ok(addr) => addr,
+            Err(_) => {
+                let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                spawn_api_server(manager.clone(), fallback)
+                    .await
+                    .expect("failed to bind local API server")
+            }
+        }
+    });
+
+    let ctx = AppContext {
+        manager: manager.clone(),
+        api_addr: bound_addr.to_string(),
+        data_dir: data_dir.display().to_string(),
+    };
+
+    let app = tauri::Builder::default()
+        .manage(ctx)
+        .invoke_handler(tauri::generate_handler![
+            get_api_info,
+            list_profiles,
+            create_profile,
+            update_profile,
+            delete_profile,
+            start_profile,
+            stop_profile,
+            clone_profile,
+            list_templates,
+            create_template,
+            update_template,
+            delete_template,
+            create_profile_from_template,
+            generate_fingerprint,
+            probe_proxy,
+            detect_local_proxies,
+            import_proxies,
+            list_kernels,
+            add_kernel,
+            rescan_kernels,
+            set_default_kernel,
+            delete_kernel,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Veil Browser desktop application");
+
+    app.run(move |app_handle, event| {
+        if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
+            let state = app_handle.state::<AppContext>();
+            rt.block_on(state.manager.shutdown_all());
+        }
+    });
+}

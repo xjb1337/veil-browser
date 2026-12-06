@@ -1,0 +1,593 @@
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, RwLock};
+use tracing::{info, warn};
+use uuid::Uuid;
+use veil_core::{
+    builtin_templates, AddKernelRequest, CreateProfileRequest, CreateTemplateRequest,
+    DetectedProxy, FingerprintConfig, FingerprintGenerator, GeoLocation, GeoProbeResult,
+    KernelEntry, KernelKind, OsType, Profile, ProfileTemplate, ProfileWithStatus, ProxyConfig,
+    ProxyProtocol, Result, RuntimeProfileStatus, StartProfileOptions, UpdateProfileRequest,
+    UpdateTemplateRequest, VeilError,
+};
+use veil_proxy::{
+    detect_local_proxies, parse_proxy_config_text, probe_proxy, LocalProxyHandle,
+    LocalProxyServer,
+};
+use veil_stealth::{write_native_patch_config, write_stealth_extension};
+use veil_storage::Storage;
+
+use crate::args::{build_launch_args, LaunchArgsInput};
+use crate::cdp::{spawn_cdp_stealth_guard, wait_for_cdp_endpoint, CdpGuardHandle};
+use crate::kernel::{discover_system_kernels, infer_kernel_kind, parse_major_version, probe_binary_version};
+
+struct RunningInstance {
+    child: Arc<Mutex<Child>>,
+    proxy_handle: Arc<Mutex<Option<LocalProxyHandle>>>,
+    cdp_guard: Arc<Mutex<Option<CdpGuardHandle>>>,
+    status: RuntimeProfileStatus,
+}
+
+pub struct ProfileManager {
+    storage: Storage,
+    running: Arc<RwLock<HashMap<Uuid, RunningInstance>>>,
+}
+
+impl ProfileManager {
+    pub fn new(storage: Storage) -> Self {
+        Self {
+            storage,
+            running: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Scan system Chromium binaries if none are stored yet (or when rescan is requested).
+    pub fn ensure_kernels_discovered(&self) -> Result<Vec<KernelEntry>> {
+        let existing = self.storage.list_kernels()?;
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+        self.rescan_kernels()
+    }
+
+    pub fn rescan_kernels(&self) -> Result<Vec<KernelEntry>> {
+        let discovered = discover_system_kernels();
+        let has_default = self
+            .storage
+            .list_kernels()?
+            .iter()
+            .any(|k| k.is_default);
+
+        for (idx, mut entry) in discovered.into_iter().enumerate() {
+            if has_default || idx > 0 {
+                entry.is_default = false;
+            }
+            let _ = self.storage.upsert_kernel(&entry);
+        }
+        self.storage.list_kernels()
+    }
+
+    pub fn list_kernels(&self) -> Result<Vec<KernelEntry>> {
+        self.storage.list_kernels()
+    }
+
+    pub fn add_kernel(&self, req: AddKernelRequest) -> Result<KernelEntry> {
+        let path = PathBuf::from(req.executable_path.trim());
+        if !path.exists() {
+            return Err(VeilError::Validation(format!(
+                "kernel executable does not exist: {}",
+                path.display()
+            )));
+        }
+
+        let version = if req.version.trim().is_empty() {
+            probe_binary_version(&path)
+        } else {
+            req.version.trim().to_string()
+        };
+        let kind = if req.kind == KernelKind::StandardChrome {
+            infer_kernel_kind(&path)
+        } else {
+            req.kind
+        };
+
+        let entry = KernelEntry {
+            id: Uuid::new_v4().to_string(),
+            name: if req.name.trim().is_empty() {
+                "Custom Chromium".to_string()
+            } else {
+                req.name.trim().to_string()
+            },
+            executable_path: path.to_string_lossy().to_string(),
+            version,
+            kind,
+            is_default: req.is_default,
+            created_at: Utc::now(),
+        };
+
+        self.storage.upsert_kernel(&entry)
+    }
+
+    pub fn set_default_kernel(&self, id: &str) -> Result<()> {
+        self.storage.set_default_kernel(id)
+    }
+
+    pub fn delete_kernel(&self, id: &str) -> Result<()> {
+        self.storage.delete_kernel(id)
+    }
+
+    pub fn default_browser_major(&self) -> u32 {
+        self.storage
+            .list_kernels()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|k| k.is_default)
+                    .map(|k| parse_major_version(&k.version))
+            })
+            .unwrap_or(136)
+    }
+
+    pub async fn list_profiles(&self) -> Result<Vec<ProfileWithStatus>> {
+        let profiles = self.storage.list_profiles()?;
+        let running = self.running.read().await;
+        Ok(profiles
+            .into_iter()
+            .map(|profile| {
+                let runtime = running
+                    .get(&profile.id)
+                    .map(|inst| inst.status.clone())
+                    .unwrap_or_else(|| RuntimeProfileStatus::stopped(profile.id));
+                ProfileWithStatus { profile, runtime }
+            })
+            .collect())
+    }
+
+    pub async fn get_profile(&self, id: Uuid) -> Result<ProfileWithStatus> {
+        let profile = self.storage.get_profile(id)?;
+        let running = self.running.read().await;
+        let runtime = running
+            .get(&id)
+            .map(|inst| inst.status.clone())
+            .unwrap_or_else(|| RuntimeProfileStatus::stopped(id));
+        Ok(ProfileWithStatus { profile, runtime })
+    }
+
+    pub fn create_profile(&self, req: CreateProfileRequest) -> Result<Profile> {
+        let major = self.default_browser_major();
+        let profile = req.into_profile(major);
+        self.storage.create_profile(&profile)
+    }
+
+    pub async fn update_profile(&self, id: Uuid, patch: UpdateProfileRequest) -> Result<Profile> {
+        self.storage.update_profile(id, patch)
+    }
+
+    pub async fn delete_profile(&self, id: Uuid) -> Result<()> {
+        if self.running.read().await.contains_key(&id) {
+            self.stop_profile(id).await?;
+        }
+        self.storage.delete_profile(id)
+    }
+
+    pub fn generate_fingerprint(
+        &self,
+        seed: Option<u64>,
+        os: Option<OsType>,
+        browser_major: Option<u32>,
+    ) -> (FingerprintConfig, Vec<String>) {
+        let s = seed.unwrap_or_else(rand_seed);
+        let target_os = os.unwrap_or(OsType::Windows);
+        let major = browser_major.unwrap_or_else(|| self.default_browser_major());
+        let fp = FingerprintGenerator::generate(s, target_os, major);
+        let warnings = FingerprintGenerator::validate_consistency(&fp);
+        (fp, warnings)
+    }
+
+    pub async fn probe_proxy(&self, proxy: &ProxyConfig) -> Result<GeoProbeResult> {
+        probe_proxy(proxy).await
+    }
+
+    pub async fn detect_local_proxies(&self) -> Vec<DetectedProxy> {
+        detect_local_proxies().await
+    }
+
+    pub fn import_proxies(
+        &self,
+        content: &str,
+        filename_hint: Option<&str>,
+    ) -> Result<Vec<DetectedProxy>> {
+        parse_proxy_config_text(content, filename_hint)
+    }
+
+    pub fn list_templates(&self) -> Result<Vec<ProfileTemplate>> {
+        let mut all = builtin_templates();
+        let custom = self.storage.list_custom_templates()?;
+        all.extend(custom);
+        Ok(all)
+    }
+
+    pub fn get_template(&self, id: &str) -> Result<ProfileTemplate> {
+        if let Some(tpl) = builtin_templates().into_iter().find(|t| t.id == id) {
+            return Ok(tpl);
+        }
+        self.storage.get_custom_template(id)
+    }
+
+    pub fn create_template(&self, req: CreateTemplateRequest) -> Result<ProfileTemplate> {
+        self.storage.create_template(req)
+    }
+
+    pub fn update_template(&self, id: &str, patch: UpdateTemplateRequest) -> Result<ProfileTemplate> {
+        if builtin_templates().iter().any(|t| t.id == id) {
+            return Err(VeilError::Validation("内置预设模板不支持修改，可新建自定义模板".to_string()));
+        }
+        self.storage.update_template(id, patch)
+    }
+
+    pub fn delete_template(&self, id: &str) -> Result<()> {
+        if builtin_templates().iter().any(|t| t.id == id) {
+            return Err(VeilError::Validation("内置预设模板不可删除".to_string()));
+        }
+        self.storage.delete_template(id)
+    }
+
+    pub fn create_profile_from_template(
+        &self,
+        template_id: &str,
+        custom_name: Option<String>,
+    ) -> Result<Profile> {
+        let tpl = self.get_template(template_id)?;
+        let major = self.default_browser_major();
+        let seed = rand_seed();
+        let mut fp = FingerprintGenerator::generate(seed, tpl.os, major);
+        fp.timezone = tpl.timezone;
+        if !tpl.languages.is_empty() {
+            fp.languages = tpl.languages;
+        }
+        fp.webrtc_mode = tpl.webrtc_mode;
+        fp.canvas_mode = tpl.canvas_mode;
+        fp.audio_mode = tpl.audio_mode;
+        fp.client_rects_mode = tpl.client_rects_mode;
+
+        let name = custom_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{} #{}", tpl.name, seed % 10_000));
+
+        let req = CreateProfileRequest {
+            name,
+            group_name: tpl.group_name,
+            notes: tpl.description,
+            proxy: tpl.proxy,
+            fingerprint: Some(fp),
+            os: tpl.os,
+            seed: Some(seed),
+            browser_major: Some(major),
+            kernel_id: tpl.kernel_id,
+            extensions: vec![],
+            start_url: tpl.start_url,
+        };
+        self.storage.create_profile(&req.into_profile(major))
+    }
+
+    pub fn clone_profile(&self, id: Uuid, custom_name: Option<String>) -> Result<Profile> {
+        let src = self.storage.get_profile(id)?;
+        let major = self.default_browser_major();
+        let seed = rand_seed();
+        let mut fp = FingerprintGenerator::generate(seed, src.fingerprint.os, major);
+        fp.timezone = src.fingerprint.timezone;
+        fp.languages = src.fingerprint.languages;
+        fp.geolocation = src.fingerprint.geolocation;
+        fp.webrtc_mode = src.fingerprint.webrtc_mode;
+        fp.canvas_mode = src.fingerprint.canvas_mode;
+        fp.audio_mode = src.fingerprint.audio_mode;
+        fp.client_rects_mode = src.fingerprint.client_rects_mode;
+
+        let name = custom_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{} (副本)", src.name));
+
+        let req = CreateProfileRequest {
+            name,
+            group_name: src.group_name,
+            notes: src.notes,
+            proxy: src.proxy,
+            fingerprint: Some(fp),
+            os: src.fingerprint.os,
+            seed: Some(seed),
+            browser_major: Some(major),
+            kernel_id: src.kernel_id,
+            extensions: src.extensions,
+            start_url: src.start_url,
+        };
+        self.storage.create_profile(&req.into_profile(major))
+    }
+
+    pub async fn running_count(&self) -> usize {
+        self.running.read().await.len()
+    }
+
+    fn resolve_kernel(&self, kernel_id: Option<&str>) -> Result<KernelEntry> {
+        let kernels = self.ensure_kernels_discovered()?;
+        if let Some(id) = kernel_id {
+            if let Some(found) = kernels.iter().find(|k| k.id == id) {
+                return Ok(found.clone());
+            }
+        }
+        kernels
+            .iter()
+            .find(|k| k.is_default)
+            .cloned()
+            .or_else(|| kernels.into_iter().next())
+            .ok_or_else(|| {
+                VeilError::Launcher(
+                    "no Chromium/Chrome kernel found; add one in Kernel Manager".to_string(),
+                )
+            })
+    }
+
+    /// Start an isolated Chromium instance for `id`.
+    pub async fn start_profile(
+        &self,
+        id: Uuid,
+        options: StartProfileOptions,
+    ) -> Result<RuntimeProfileStatus> {
+        if let Some(existing) = self.running.read().await.get(&id) {
+            return Ok(existing.status.clone());
+        }
+
+        let mut profile = self.storage.get_profile(id)?;
+        let kernel = self.resolve_kernel(profile.kernel_id.as_deref())?;
+        let kernel_path = PathBuf::from(&kernel.executable_path);
+        if !kernel_path.exists() {
+            return Err(VeilError::Launcher(format!(
+                "kernel binary not found at {}",
+                kernel_path.display()
+            )));
+        }
+
+        // Optionally synchronize exit IP geo traits before launch (graceful fallback on probe error).
+        if profile.proxy.protocol != ProxyProtocol::Direct && profile.proxy.sync_geo {
+            match probe_proxy(&profile.proxy).await {
+                Ok(geo) => {
+                    let mut fp = profile.fingerprint.clone();
+                    fp.timezone = geo.timezone;
+                    fp.languages = geo.languages;
+                    fp.geolocation = Some(GeoLocation {
+                        latitude: geo.latitude,
+                        longitude: geo.longitude,
+                        accuracy: 25.0,
+                    });
+                    if let Ok(updated) = self.storage.update_profile(
+                        id,
+                        UpdateProfileRequest {
+                            fingerprint: Some(fp),
+                            ..Default::default()
+                        },
+                    ) {
+                        profile = updated;
+                    }
+                }
+                Err(err) => {
+                    warn!("geo sync probe skipped for profile {}: {}", id, err);
+                }
+            }
+        }
+
+        let paths = self.storage.dir_manager().ensure_profile_dirs(id)?;
+
+        // Start per-profile fail-closed local proxy gateway if proxy is configured.
+        let mut proxy_handle = if profile.proxy.protocol != ProxyProtocol::Direct {
+            Some(LocalProxyServer::spawn(profile.proxy.clone()).await?)
+        } else {
+            None
+        };
+        let local_proxy_port = proxy_handle.as_ref().map(|h| h.port());
+
+        // Prepare stealth artifacts according to kernel capability.
+        match kernel.kind {
+            KernelKind::PatchedChromium => {
+                write_native_patch_config(&paths.native_patch_config, &profile.fingerprint)?;
+            }
+            KernelKind::ChromiumForTesting => {
+                write_stealth_extension(&paths.runtime_ext_dir, &profile.fingerprint)?;
+            }
+            KernelKind::StandardChrome => {}
+        }
+
+        // StandardChrome always needs CDP stealth injection because Chrome 137+ disables --load-extension.
+        let needs_cdp_stealth = kernel.kind == KernelKind::StandardChrome;
+        let use_cdp = options.enable_cdp || needs_cdp_stealth;
+        let cdp_port = if use_cdp {
+            Some(allocate_ephemeral_port()?)
+        } else {
+            None
+        };
+
+        let effective_start_url = options
+            .start_url
+            .clone()
+            .or_else(|| profile.start_url.clone());
+
+        let args = build_launch_args(LaunchArgsInput {
+            profile: &profile,
+            user_data_dir: &paths.user_data_dir,
+            runtime_ext_dir: &paths.runtime_ext_dir,
+            native_patch_config: &paths.native_patch_config,
+            kernel_kind: kernel.kind,
+            local_proxy_port,
+            cdp_port,
+            options: &options,
+            defer_start_url_to_cdp: needs_cdp_stealth && effective_start_url.is_some(),
+        });
+
+        let mut cmd = Command::new(&kernel_path);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(mut h) = proxy_handle.take() {
+                    h.stop();
+                }
+                return Err(VeilError::Launcher(format!(
+                    "failed to launch Chromium ({}): {err}",
+                    kernel_path.display()
+                )));
+            }
+        };
+
+        let pid = child.id();
+        let child_arc = Arc::new(Mutex::new(child));
+        let proxy_arc = Arc::new(Mutex::new(proxy_handle));
+        let mut cdp_guard_handle = None;
+
+        let mut ws_endpoint = None;
+        if let Some(port) = cdp_port {
+            match wait_for_cdp_endpoint(port, Duration::from_secs(12)).await {
+                Ok(endpoints) => {
+                    if needs_cdp_stealth {
+                        match spawn_cdp_stealth_guard(
+                            &endpoints.browser_ws_url,
+                            profile.fingerprint.clone(),
+                            effective_start_url.clone(),
+                        )
+                        .await
+                        {
+                            Ok(guard) => cdp_guard_handle = Some(guard),
+                            Err(err) => {
+                                warn!("CDP stealth guard warning for {}: {err}", id);
+                            }
+                        }
+                    }
+                    if options.enable_cdp || needs_cdp_stealth {
+                        ws_endpoint = Some(endpoints.browser_ws_url);
+                    }
+                }
+                Err(err) => {
+                    // Cleanup child and proxy if CDP failed to initialize
+                    let mut c = child_arc.lock().await;
+                    let _ = c.kill().await;
+                    if let Some(mut h) = proxy_arc.lock().await.take() {
+                        h.stop();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let cdp_guard_arc = Arc::new(Mutex::new(cdp_guard_handle));
+
+        let status = RuntimeProfileStatus {
+            profile_id: id,
+            running: true,
+            pid,
+            local_proxy_port,
+            cdp_port,
+            ws_endpoint,
+            started_at: Some(Utc::now()),
+        };
+
+        {
+            let mut map = self.running.write().await;
+            map.insert(
+                id,
+                RunningInstance {
+                    child: child_arc.clone(),
+                    proxy_handle: proxy_arc.clone(),
+                    cdp_guard: cdp_guard_arc.clone(),
+                    status: status.clone(),
+                },
+            );
+        }
+
+        // Background reaper: cleans up proxy port & runtime state when user closes browser window.
+        let running_ref = self.running.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let exited = {
+                    let mut c = child_arc.lock().await;
+                    match c.try_wait() {
+                        Ok(Some(_)) | Err(_) => true,
+                        Ok(None) => false,
+                    }
+                };
+                if exited {
+                    if let Some(mut g) = cdp_guard_arc.lock().await.take() {
+                        g.stop();
+                    }
+                    if let Some(mut h) = proxy_arc.lock().await.take() {
+                        h.stop();
+                    }
+                    running_ref.write().await.remove(&id);
+                    info!("profile {} browser exited and resources cleaned up", id);
+                    break;
+                }
+            }
+        });
+
+        Ok(status)
+    }
+
+    pub async fn stop_profile(&self, id: Uuid) -> Result<()> {
+        let instance = self.running.write().await.remove(&id);
+        let Some(inst) = instance else {
+            return Ok(());
+        };
+
+        if let Some(mut guard) = inst.cdp_guard.lock().await.take() {
+            guard.stop();
+        }
+
+        {
+            let mut child = inst.child.lock().await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+
+        if let Some(mut handle) = inst.proxy_handle.lock().await.take() {
+            handle.stop();
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown_all(&self) {
+        let ids: Vec<Uuid> = self.running.read().await.keys().copied().collect();
+        for id in ids {
+            let _ = self.stop_profile(id).await;
+        }
+    }
+}
+
+fn allocate_ephemeral_port() -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn rand_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    nanos ^ seq.wrapping_mul(0x9e3779b97f4a7c15)
+}

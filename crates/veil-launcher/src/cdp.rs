@@ -1,0 +1,378 @@
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+use tokio::time::sleep;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, warn};
+use veil_core::{FingerprintConfig, OsType, Result, VeilError};
+use veil_stealth::build_stealth_script;
+
+#[derive(Debug, Clone)]
+pub struct CdpEndpoints {
+    pub browser_ws_url: String,
+    pub page_ws_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionResp {
+    #[serde(rename = "webSocketDebuggerUrl")]
+    web_socket_debugger_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TargetInfo {
+    #[serde(rename = "type")]
+    target_type: String,
+    #[serde(rename = "webSocketDebuggerUrl")]
+    web_socket_debugger_url: Option<String>,
+}
+
+pub struct CdpGuardHandle {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl CdpGuardHandle {
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for CdpGuardHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Poll CDP `/json/version` and `/json/list` until both browser and page WebSocket URLs are ready.
+pub async fn wait_for_cdp_endpoint(port: u16, timeout: Duration) -> Result<CdpEndpoints> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| VeilError::Launcher(e.to_string()))?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let version_url = format!("http://127.0.0.1:{port}/json/version");
+    let list_url = format!("http://127.0.0.1:{port}/json/list");
+
+    loop {
+        if let Ok(v_resp) = client.get(&version_url).send().await {
+            if let Ok(ver) = v_resp.json::<VersionResp>().await {
+                if let Ok(l_resp) = client.get(&list_url).send().await {
+                    if let Ok(targets) = l_resp.json::<Vec<TargetInfo>>().await {
+                        if let Some(page) = targets
+                            .into_iter()
+                            .find(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
+                        {
+                            return Ok(CdpEndpoints {
+                                browser_ws_url: ver.web_socket_debugger_url,
+                                page_ws_url: page.web_socket_debugger_url.unwrap(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Err(VeilError::Launcher(format!(
+                "timed out waiting for Chromium CDP endpoint on port {port}"
+            )));
+        }
+        sleep(Duration::from_millis(120)).await;
+    }
+}
+
+fn build_user_agent_metadata(fp: &FingerprintConfig) -> Value {
+    let major = fp.browser_version.split('.').next().unwrap_or("136");
+    let (platform_name, arch) = match fp.os {
+        OsType::Windows => ("Windows", "x86"),
+        OsType::MacOS => ("macOS", "arm"),
+        OsType::Linux => ("Linux", "x86"),
+    };
+
+    json!({
+        "brands": [
+            { "brand": "Chromium", "version": major },
+            { "brand": "Google Chrome", "version": major },
+            { "brand": "Not_A Brand", "version": "24" }
+        ],
+        "fullVersionList": [
+            { "brand": "Chromium", "version": &fp.browser_version },
+            { "brand": "Google Chrome", "version": &fp.browser_version },
+            { "brand": "Not_A Brand", "version": "24.0.0.0" }
+        ],
+        "platform": platform_name,
+        "platformVersion": &fp.os_version,
+        "architecture": arch,
+        "model": "",
+        "mobile": false,
+        "bitness": "64",
+        "wow64": false
+    })
+}
+
+async fn send_flat_cmd(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: &mut u64,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<()> {
+    *id += 1;
+    let mut payload = json!({
+        "id": *id,
+        "method": method,
+        "params": params,
+    });
+    if let Some(sid) = session_id {
+        payload["sessionId"] = json!(sid);
+    }
+    ws.send(Message::Text(payload.to_string().into()))
+        .await
+        .map_err(|e| VeilError::Launcher(format!("CDP send {method} failed: {e}")))
+}
+
+async fn apply_to_session(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    next_id: &mut u64,
+    session_id: &str,
+    fp: &FingerprintConfig,
+    script: &str,
+    resume_debugger: bool,
+    navigate_to: Option<&str>,
+) -> Result<()> {
+    // Note: Page.enable does NOT trigger Runtime.enable automation leaks.
+    send_flat_cmd(ws, next_id, Some(session_id), "Page.enable", json!({})).await?;
+    send_flat_cmd(
+        ws,
+        next_id,
+        Some(session_id),
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": script }),
+    )
+    .await?;
+
+    let accept_lang = if fp.languages.is_empty() {
+        "en-US,en".to_string()
+    } else {
+        fp.languages.join(",")
+    };
+    send_flat_cmd(
+        ws,
+        next_id,
+        Some(session_id),
+        "Emulation.setUserAgentOverride",
+        json!({
+            "userAgent": fp.user_agent,
+            "acceptLanguage": accept_lang,
+            "platform": fp.platform,
+            "userAgentMetadata": build_user_agent_metadata(fp),
+        }),
+    )
+    .await?;
+
+    if !fp.timezone.trim().is_empty() {
+        send_flat_cmd(
+            ws,
+            next_id,
+            Some(session_id),
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": fp.timezone }),
+        )
+        .await?;
+    }
+
+    if let Some(locale) = fp.languages.first() {
+        send_flat_cmd(
+            ws,
+            next_id,
+            Some(session_id),
+            "Emulation.setLocaleOverride",
+            json!({ "locale": locale }),
+        )
+        .await?;
+    }
+
+    if let Some(geo) = &fp.geolocation {
+        send_flat_cmd(
+            ws,
+            next_id,
+            Some(session_id),
+            "Emulation.setGeolocationOverride",
+            json!({
+                "latitude": geo.latitude,
+                "longitude": geo.longitude,
+                "accuracy": geo.accuracy.max(10.0),
+            }),
+        )
+        .await?;
+    }
+
+    if resume_debugger {
+        send_flat_cmd(
+            ws,
+            next_id,
+            Some(session_id),
+            "Runtime.runIfWaitingForDebugger",
+            json!({}),
+        )
+        .await?;
+    }
+
+    if let Some(url) = navigate_to.filter(|u| !u.trim().is_empty()) {
+        send_flat_cmd(
+            ws,
+            next_id,
+            Some(session_id),
+            "Page.navigate",
+            json!({ "url": url.trim() }),
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Keep a persistent browser-level CDP session alive so Emulation overrides and
+/// `Page.addScriptToEvaluateOnNewDocument` remain active across the browser lifetime
+/// and automatically apply to every newly opened tab without ever calling `Runtime.enable`.
+pub async fn spawn_cdp_stealth_guard(
+    browser_ws_url: &str,
+    fp: FingerprintConfig,
+    initial_navigate_url: Option<String>,
+) -> Result<CdpGuardHandle> {
+    let (mut ws, _) = connect_async(browser_ws_url)
+        .await
+        .map_err(|e| VeilError::Launcher(format!("failed to connect browser CDP ws: {e}")))?;
+
+    let script = build_stealth_script(&fp);
+    let mut next_id = 0u64;
+
+    // Enable auto-attach with flatten=true so all existing and future page targets get attached.
+    send_flat_cmd(
+        &mut ws,
+        &mut next_id,
+        None,
+        "Target.setAutoAttach",
+        json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true
+        }),
+    )
+    .await?;
+    let auto_attach_cmd_id = next_id;
+
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let mut ready_tx = Some(ready_tx);
+        let mut navigated_initial = false;
+        let mut last_nav_cmd_id: Option<u64> = None;
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    let _ = ws.close(None).await;
+                    break;
+                }
+                msg = ws.next() => {
+                    match msg {
+                        Some(Ok(Message::Text(txt))) => {
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                                continue;
+                            };
+
+                            if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
+                                if method == "Target.attachedToTarget" {
+                                    let params = &val["params"];
+                                    let session_id = params["sessionId"].as_str().unwrap_or("");
+                                    let target_type = params["targetInfo"]["type"].as_str().unwrap_or("");
+                                    let waiting = params["waitingForDebugger"].as_bool().unwrap_or(false);
+
+                                    if target_type == "page" && !session_id.is_empty() {
+                                        let nav = if !navigated_initial {
+                                            navigated_initial = true;
+                                            initial_navigate_url.as_deref()
+                                        } else {
+                                            None
+                                        };
+                                        if let Err(err) = apply_to_session(
+                                            &mut ws,
+                                            &mut next_id,
+                                            session_id,
+                                            &fp,
+                                            &script,
+                                            waiting,
+                                            nav,
+                                        ).await {
+                                            warn!("failed to apply stealth to CDP target: {err}");
+                                        } else if nav.is_some() {
+                                            last_nav_cmd_id = Some(next_id);
+                                        } else if last_nav_cmd_id.is_none() {
+                                            last_nav_cmd_id = Some(next_id);
+                                        }
+                                    } else if waiting && !session_id.is_empty() {
+                                        let _ = send_flat_cmd(
+                                            &mut ws,
+                                            &mut next_id,
+                                            Some(session_id),
+                                            "Runtime.runIfWaitingForDebugger",
+                                            json!({}),
+                                        ).await;
+                                    }
+                                }
+                            } else if let Some(cmd_id) = val.get("id").and_then(|v| v.as_u64()) {
+                                if Some(cmd_id) == last_nav_cmd_id || (cmd_id >= auto_attach_cmd_id && navigated_initial && last_nav_cmd_id.is_none()) {
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(Ok(()));
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => {
+                            debug!("browser CDP guard ws closed");
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Err(VeilError::Launcher("CDP browser socket closed during init".to_string())));
+                            }
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            warn!("browser CDP guard recv error: {err}");
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(Err(VeilError::Launcher(err.to_string())));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    match tokio::time::timeout(Duration::from_secs(8), ready_rx).await {
+        Ok(Ok(Ok(()))) => Ok(CdpGuardHandle {
+            shutdown_tx: Some(shutdown_tx),
+        }),
+        Ok(Ok(Err(e))) => Err(e),
+        _ => {
+            // Even if initial ready timed out (e.g., no page yet), keep guard alive unless killed
+            Ok(CdpGuardHandle {
+                shutdown_tx: Some(shutdown_tx),
+            })
+        }
+    }
+}
