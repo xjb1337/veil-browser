@@ -1,8 +1,9 @@
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use uuid::Uuid;
 use veil_core::{
     CreateTemplateRequest, FingerprintConfig, KernelEntry, KernelKind, NoiseMode, OsType, Profile,
@@ -12,9 +13,38 @@ use veil_core::{
 
 use crate::profile_dir::ProfileDirManager;
 
+const MAX_READ_POOL: usize = 8;
+
+struct ReadConnGuard<'a> {
+    pool: &'a Mutex<Vec<Connection>>,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("read connection present")
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut pool) = self.pool.lock() {
+                if pool.len() < MAX_READ_POOL {
+                    pool.push(conn);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Storage {
-    conn: Arc<Mutex<Connection>>,
+    write_conn: Arc<Mutex<Connection>>,
+    read_pool: Arc<Mutex<Vec<Connection>>>,
+    db_path: PathBuf,
     secret: Arc<SecretBox>,
     data_dir: PathBuf,
     dir_manager: ProfileDirManager,
@@ -32,13 +62,51 @@ impl Storage {
             .map_err(|e| VeilError::Storage(format!("failed to open sqlite db: {e}")))?;
 
         let storage = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            write_conn: Arc::new(Mutex::new(conn)),
+            read_pool: Arc::new(Mutex::new(Vec::new())),
+            db_path,
             secret,
             data_dir: data_dir.to_path_buf(),
             dir_manager: ProfileDirManager::new(data_dir),
         };
         storage.migrate()?;
         Ok(storage)
+    }
+
+    fn open_read_connection(&self) -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| VeilError::Storage(format!("failed to open sqlite read connection: {e}")))?;
+        conn.execute_batch(
+            r#"
+            PRAGMA busy_timeout = 5000;
+            PRAGMA query_only = ON;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -8000;
+            "#,
+        )
+        .map_err(Self::map_err)?;
+        Ok(conn)
+    }
+
+    fn acquire_read(&self) -> Result<ReadConnGuard<'_>> {
+        let existing = {
+            let mut pool = self
+                .read_pool
+                .lock()
+                .map_err(|e| VeilError::Storage(e.to_string()))?;
+            pool.pop()
+        };
+        let conn = match existing {
+            Some(c) => c,
+            None => self.open_read_connection()?,
+        };
+        Ok(ReadConnGuard {
+            pool: &self.read_pool,
+            conn: Some(conn),
+        })
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -54,7 +122,7 @@ impl Storage {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -227,7 +295,7 @@ impl Storage {
     }
 
     pub fn list_profiles(&self) -> Result<Vec<Profile>> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.acquire_read()?;
         let mut stmt = conn
             .prepare_cached(
                 r#"
@@ -253,7 +321,7 @@ impl Storage {
     }
 
     pub fn get_profile(&self, id: Uuid) -> Result<Profile> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.acquire_read()?;
         let mut stmt = conn
             .prepare_cached(
                 r#"
@@ -291,7 +359,7 @@ impl Storage {
         let extensions_json = serde_json::to_string(&profile.extensions).map_err(Self::map_err)?;
 
         {
-            let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+            let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
             conn.execute(
                 r#"
                 INSERT INTO profiles (
@@ -373,7 +441,7 @@ impl Storage {
         let fingerprint_json = serde_json::to_string(&current.fingerprint).map_err(Self::map_err)?;
         let extensions_json = serde_json::to_string(&current.extensions).map_err(Self::map_err)?;
 
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         conn.execute(
             r#"
             UPDATE profiles SET
@@ -420,7 +488,7 @@ impl Storage {
     }
 
     pub fn delete_profile(&self, id: Uuid) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let affected = conn
             .execute("DELETE FROM profiles WHERE id = ?1", params![id.to_string()])
             .map_err(Self::map_err)?;
@@ -435,7 +503,7 @@ impl Storage {
     }
 
     pub fn list_kernels(&self) -> Result<Vec<KernelEntry>> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.acquire_read()?;
         let mut stmt = conn
             .prepare_cached(
                 r#"
@@ -488,7 +556,7 @@ impl Storage {
     }
 
     pub fn upsert_kernel(&self, kernel: &KernelEntry) -> Result<KernelEntry> {
-        let mut conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let mut conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let tx = conn.transaction().map_err(Self::map_err)?;
 
         if kernel.is_default {
@@ -528,7 +596,7 @@ impl Storage {
     }
 
     pub fn set_default_kernel(&self, id: &str) -> Result<()> {
-        let mut conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let mut conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let tx = conn.transaction().map_err(Self::map_err)?;
         tx.execute("UPDATE kernels SET is_default = 0", [])
             .map_err(Self::map_err)?;
@@ -543,7 +611,7 @@ impl Storage {
     }
 
     pub fn delete_kernel(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let affected = conn
             .execute("DELETE FROM kernels WHERE id = ?1", params![id])
             .map_err(Self::map_err)?;
@@ -666,7 +734,7 @@ impl Storage {
     }
 
     pub fn list_custom_templates(&self) -> Result<Vec<ProfileTemplate>> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.acquire_read()?;
         let mut stmt = conn
             .prepare_cached(
                 r#"
@@ -692,7 +760,7 @@ impl Storage {
     }
 
     pub fn get_custom_template(&self, id: &str) -> Result<ProfileTemplate> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.acquire_read()?;
         let mut stmt = conn
             .prepare_cached(
                 r#"
@@ -741,7 +809,7 @@ impl Storage {
         };
 
         {
-            let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+            let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
             conn.execute(
                 r#"
                 INSERT INTO templates (
@@ -841,7 +909,7 @@ impl Storage {
         let languages_json = serde_json::to_string(&current.languages).map_err(Self::map_err)?;
 
         {
-            let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+            let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
             conn.execute(
                 r#"
                 UPDATE templates SET
@@ -896,7 +964,7 @@ impl Storage {
     }
 
     pub fn delete_template(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
+        let conn = self.write_conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let affected = conn
             .execute("DELETE FROM templates WHERE id = ?1", params![id])
             .map_err(Self::map_err)?;
@@ -950,7 +1018,7 @@ mod tests {
 
         // Inspect raw sqlite column to verify password is not stored in plaintext.
         {
-            let conn = storage.conn.lock().unwrap();
+            let conn = storage.write_conn.lock().unwrap();
             let raw_pw: Option<String> = conn
                 .query_row(
                     "SELECT proxy_password_enc FROM profiles WHERE id = ?1",
@@ -1018,7 +1086,7 @@ mod tests {
         assert_eq!(storage.list_custom_templates().unwrap().len(), 1);
 
         {
-            let conn = storage.conn.lock().unwrap();
+            let conn = storage.write_conn.lock().unwrap();
             let raw_pw: Option<String> = conn
                 .query_row(
                     "SELECT proxy_password_enc FROM templates WHERE id = ?1",
@@ -1044,6 +1112,82 @@ mod tests {
 
         storage.delete_template(&created.id).expect("delete template");
         assert!(storage.list_custom_templates().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn concurrent_wal_reads_do_not_block_on_single_mutex() {
+        let temp_dir = std::env::temp_dir().join(format!("veil_wal_test_{}", Uuid::new_v4()));
+        let storage = Storage::open(&temp_dir).expect("open storage");
+
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let req = CreateProfileRequest {
+                name: format!("WAL-Profile-{i}"),
+                group_name: "Default".to_string(),
+                notes: String::new(),
+                proxy: ProxyConfig::default(),
+                fingerprint: None,
+                os: OsType::Windows,
+                seed: Some(100 + i),
+                browser_major: Some(136),
+                kernel_id: None,
+                extensions: vec![],
+                start_url: None,
+            };
+            let created = storage
+                .create_profile(&req.into_profile(136))
+                .expect("create profile");
+            ids.push(created.id);
+        }
+
+        // Hold write_conn lock explicitly while multiple reader threads query concurrently.
+        let write_guard = storage.write_conn.lock().unwrap();
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let s = storage.clone();
+            let target_id = ids[tid % ids.len()];
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    let list = s.list_profiles().expect("concurrent list_profiles");
+                    assert_eq!(list.len(), 5);
+                    let one = s.get_profile(target_id).expect("concurrent get_profile");
+                    assert_eq!(one.id, target_id);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("reader thread succeeded");
+        }
+        drop(write_guard);
+
+        // Now perform an update while readers run concurrently.
+        let writer_storage = storage.clone();
+        let update_id = ids[0];
+        let writer = std::thread::spawn(move || {
+            writer_storage
+                .update_profile(
+                    update_id,
+                    UpdateProfileRequest {
+                        name: Some("WAL-Profile-Updated".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .expect("update profile");
+        });
+        let reader_storage = storage.clone();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..10 {
+                let list = reader_storage.list_profiles().expect("list during write");
+                assert_eq!(list.len(), 5);
+            }
+        });
+        writer.join().expect("writer succeeded");
+        reader.join().expect("reader succeeded");
+
+        let updated = storage.get_profile(ids[0]).expect("get updated");
+        assert_eq!(updated.name, "WAL-Profile-Updated");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

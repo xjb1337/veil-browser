@@ -45,6 +45,17 @@ fn map_err<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
 }
 
+async fn run_blocking<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> veil_core::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("blocking task join error: {e}"))?
+        .map_err(map_err)
+}
+
 #[tauri::command]
 async fn get_api_info(ctx: State<'_, AppContext>) -> Result<ApiInfo, String> {
     Ok(ApiInfo {
@@ -56,9 +67,15 @@ async fn get_api_info(ctx: State<'_, AppContext>) -> Result<ApiInfo, String> {
 
 #[tauri::command]
 async fn bootstrap_state(ctx: State<'_, AppContext>) -> Result<BootstrapPayload, String> {
-    let profiles = ctx.manager.list_profiles().await.map_err(map_err)?;
-    let templates = ctx.manager.list_templates().map_err(map_err)?;
-    let kernels = ctx.manager.list_kernels().map_err(map_err)?;
+    let manager = ctx.manager.clone();
+    let (profiles, (templates, kernels)) = tokio::try_join!(
+        async { ctx.manager.list_profiles().await.map_err(map_err) },
+        run_blocking(move || {
+            let templates = manager.list_templates()?;
+            let kernels = manager.list_kernels()?;
+            Ok((templates, kernels))
+        }),
+    )?;
     let running_count = ctx.manager.running_count().await;
     Ok(BootstrapPayload {
         profiles,
@@ -104,7 +121,8 @@ async fn create_profile(
     ctx: State<'_, AppContext>,
     req: CreateProfileRequest,
 ) -> Result<Profile, String> {
-    ctx.manager.create_profile(req).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.create_profile(req)).await
 }
 
 #[tauri::command]
@@ -144,12 +162,14 @@ async fn clone_profile(
     id: Uuid,
     name: Option<String>,
 ) -> Result<Profile, String> {
-    ctx.manager.clone_profile(id, name).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.clone_profile(id, name)).await
 }
 
 #[tauri::command]
 async fn list_templates(ctx: State<'_, AppContext>) -> Result<Vec<ProfileTemplate>, String> {
-    ctx.manager.list_templates().map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.list_templates()).await
 }
 
 #[tauri::command]
@@ -157,7 +177,8 @@ async fn create_template(
     ctx: State<'_, AppContext>,
     req: CreateTemplateRequest,
 ) -> Result<ProfileTemplate, String> {
-    ctx.manager.create_template(req).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.create_template(req)).await
 }
 
 #[tauri::command]
@@ -166,12 +187,14 @@ async fn update_template(
     id: String,
     patch: UpdateTemplateRequest,
 ) -> Result<ProfileTemplate, String> {
-    ctx.manager.update_template(&id, patch).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.update_template(&id, patch)).await
 }
 
 #[tauri::command]
 async fn delete_template(ctx: State<'_, AppContext>, id: String) -> Result<(), String> {
-    ctx.manager.delete_template(&id).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.delete_template(&id)).await
 }
 
 #[tauri::command]
@@ -180,9 +203,8 @@ async fn create_profile_from_template(
     template_id: String,
     name: Option<String>,
 ) -> Result<Profile, String> {
-    ctx.manager
-        .create_profile_from_template(&template_id, name)
-        .map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.create_profile_from_template(&template_id, name)).await
 }
 
 #[tauri::command]
@@ -192,11 +214,15 @@ async fn generate_fingerprint(
     os: Option<OsType>,
     browser_major: Option<u32>,
 ) -> Result<GeneratedFingerprintResult, String> {
-    let (fingerprint, warnings) = ctx.manager.generate_fingerprint(seed, os, browser_major);
-    Ok(GeneratedFingerprintResult {
-        fingerprint,
-        warnings,
+    let manager = ctx.manager.clone();
+    run_blocking(move || {
+        let (fingerprint, warnings) = manager.generate_fingerprint(seed, os, browser_major);
+        Ok(GeneratedFingerprintResult {
+            fingerprint,
+            warnings,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -218,14 +244,14 @@ async fn import_proxies(
     content: String,
     filename: Option<String>,
 ) -> Result<Vec<DetectedProxy>, String> {
-    ctx.manager
-        .import_proxies(&content, filename.as_deref())
-        .map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.import_proxies(&content, filename.as_deref())).await
 }
 
 #[tauri::command]
 async fn list_kernels(ctx: State<'_, AppContext>) -> Result<Vec<KernelEntry>, String> {
-    ctx.manager.ensure_kernels_discovered().map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.list_kernels()).await
 }
 
 #[tauri::command]
@@ -233,22 +259,26 @@ async fn add_kernel(
     ctx: State<'_, AppContext>,
     req: AddKernelRequest,
 ) -> Result<KernelEntry, String> {
-    ctx.manager.add_kernel(req).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.add_kernel(req)).await
 }
 
 #[tauri::command]
 async fn rescan_kernels(ctx: State<'_, AppContext>) -> Result<Vec<KernelEntry>, String> {
-    ctx.manager.rescan_kernels().map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.rescan_kernels()).await
 }
 
 #[tauri::command]
 async fn set_default_kernel(ctx: State<'_, AppContext>, id: String) -> Result<(), String> {
-    ctx.manager.set_default_kernel(&id).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.set_default_kernel(&id)).await
 }
 
 #[tauri::command]
 async fn delete_kernel(ctx: State<'_, AppContext>, id: String) -> Result<(), String> {
-    ctx.manager.delete_kernel(&id).map_err(map_err)
+    let manager = ctx.manager.clone();
+    run_blocking(move || manager.delete_kernel(&id)).await
 }
 
 #[tauri::command]
@@ -275,9 +305,8 @@ pub fn run() {
     let storage = Storage::open(&data_dir).expect("failed to initialize Veil storage");
     let manager = Arc::new(ProfileManager::new(storage));
 
-    let rt = tokio::runtime::Runtime::new().expect("failed to start Tokio runtime");
     let preferred = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47890);
-    let bound_addr = rt.block_on(async {
+    let bound_addr = tauri::async_runtime::block_on(async {
         match spawn_api_server(manager.clone(), preferred).await {
             Ok(addr) => addr,
             Err(_) => {
@@ -295,7 +324,6 @@ pub fn run() {
         data_dir: data_dir.display().to_string(),
     };
 
-    let rt_handle = rt.handle().clone();
     let manager_for_setup = manager.clone();
 
     let app = tauri::Builder::default()
@@ -304,9 +332,8 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let mut rx = manager_for_setup.subscribe_events();
             let mgr_kernels = manager_for_setup.clone();
-            let rt_kernels = rt_handle.clone();
 
-            rt_handle.spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
@@ -318,7 +345,7 @@ pub fn run() {
                 }
             });
 
-            rt_kernels.spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = mgr_kernels.ensure_kernels_discovered();
                 })
@@ -363,7 +390,7 @@ pub fn run() {
     app.run(move |app_handle, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
             let state = app_handle.state::<AppContext>();
-            rt.block_on(state.manager.shutdown_all());
+            tauri::async_runtime::block_on(state.manager.shutdown_all());
         }
     });
 }

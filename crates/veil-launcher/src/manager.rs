@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ use crate::kernel::{discover_system_kernels, infer_kernel_kind, parse_major_vers
 pub enum ManagerEvent {
     ProfileStarted { status: RuntimeProfileStatus },
     ProfileStopped { profile_id: Uuid },
+    ProfileUpserted { profile: Profile },
+    ProfileDeleted { profile_id: Uuid },
     ProfilesChanged,
     TemplatesChanged,
     KernelsChanged,
@@ -57,6 +60,7 @@ pub struct ProfileManager {
     running: Arc<RwLock<HashMap<Uuid, RunningInstance>>>,
     download_status: Arc<RwLock<KernelDownloadStatus>>,
     events_tx: broadcast::Sender<ManagerEvent>,
+    kernels_scanned_once: Arc<AtomicBool>,
 }
 
 impl ProfileManager {
@@ -67,6 +71,7 @@ impl ProfileManager {
             running: Arc::new(RwLock::new(HashMap::new())),
             download_status: Arc::new(RwLock::new(KernelDownloadStatus::default())),
             events_tx,
+            kernels_scanned_once: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -90,32 +95,21 @@ impl ProfileManager {
         &self.storage
     }
 
-    /// Scan system Chromium binaries if none are stored yet (or when rescan is requested).
+    /// Scan system Chromium binaries if none are stored yet (at most once automatically per process).
     pub fn ensure_kernels_discovered(&self) -> Result<Vec<KernelEntry>> {
-        let existing = self.storage.list_kernels()?;
-        if !existing.is_empty() {
-            return Ok(existing);
-        }
-        self.rescan_kernels()
+        ensure_kernels_discovered_with(
+            &self.storage,
+            &self.kernels_scanned_once,
+            &self.events_tx,
+        )
     }
 
     pub fn rescan_kernels(&self) -> Result<Vec<KernelEntry>> {
-        let discovered = discover_system_kernels();
-        let has_default = self
-            .storage
-            .list_kernels()?
-            .iter()
-            .any(|k| k.is_default);
-
-        for (idx, mut entry) in discovered.into_iter().enumerate() {
-            if has_default || idx > 0 {
-                entry.is_default = false;
-            }
-            let _ = self.storage.upsert_kernel(&entry);
-        }
-        let list = self.storage.list_kernels()?;
-        self.emit_event(ManagerEvent::KernelsChanged);
-        Ok(list)
+        rescan_kernels_with(
+            &self.storage,
+            &self.kernels_scanned_once,
+            &self.events_tx,
+        )
     }
 
     pub fn list_kernels(&self) -> Result<Vec<KernelEntry>> {
@@ -186,7 +180,10 @@ impl ProfileManager {
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<ProfileWithStatus>> {
-        let profiles = self.storage.list_profiles()?;
+        let storage = self.storage.clone();
+        let profiles = tokio::task::spawn_blocking(move || storage.list_profiles())
+            .await
+            .map_err(|e| VeilError::Internal(format!("blocking task join error: {e}")))??;
         let running = self.running.read().await;
         Ok(profiles
             .into_iter()
@@ -201,7 +198,10 @@ impl ProfileManager {
     }
 
     pub async fn get_profile(&self, id: Uuid) -> Result<ProfileWithStatus> {
-        let profile = self.storage.get_profile(id)?;
+        let storage = self.storage.clone();
+        let profile = tokio::task::spawn_blocking(move || storage.get_profile(id))
+            .await
+            .map_err(|e| VeilError::Internal(format!("blocking task join error: {e}")))??;
         let running = self.running.read().await;
         let runtime = running
             .get(&id)
@@ -214,13 +214,20 @@ impl ProfileManager {
         let major = self.default_browser_major();
         let profile = req.into_profile(major);
         let created = self.storage.create_profile(&profile)?;
-        self.emit_event(ManagerEvent::ProfilesChanged);
+        self.emit_event(ManagerEvent::ProfileUpserted {
+            profile: created.clone(),
+        });
         Ok(created)
     }
 
     pub async fn update_profile(&self, id: Uuid, patch: UpdateProfileRequest) -> Result<Profile> {
-        let updated = self.storage.update_profile(id, patch)?;
-        self.emit_event(ManagerEvent::ProfilesChanged);
+        let storage = self.storage.clone();
+        let updated = tokio::task::spawn_blocking(move || storage.update_profile(id, patch))
+            .await
+            .map_err(|e| VeilError::Internal(format!("blocking task join error: {e}")))??;
+        self.emit_event(ManagerEvent::ProfileUpserted {
+            profile: updated.clone(),
+        });
         Ok(updated)
     }
 
@@ -228,8 +235,11 @@ impl ProfileManager {
         if self.running.read().await.contains_key(&id) {
             self.stop_profile(id).await?;
         }
-        self.storage.delete_profile(id)?;
-        self.emit_event(ManagerEvent::ProfilesChanged);
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || storage.delete_profile(id))
+            .await
+            .map_err(|e| VeilError::Internal(format!("blocking task join error: {e}")))??;
+        self.emit_event(ManagerEvent::ProfileDeleted { profile_id: id });
         Ok(())
     }
 
@@ -338,7 +348,9 @@ impl ProfileManager {
             start_url: tpl.start_url,
         };
         let created = self.storage.create_profile(&req.into_profile(major))?;
-        self.emit_event(ManagerEvent::ProfilesChanged);
+        self.emit_event(ManagerEvent::ProfileUpserted {
+            profile: created.clone(),
+        });
         Ok(created)
     }
 
@@ -375,31 +387,14 @@ impl ProfileManager {
             start_url: src.start_url,
         };
         let created = self.storage.create_profile(&req.into_profile(major))?;
-        self.emit_event(ManagerEvent::ProfilesChanged);
+        self.emit_event(ManagerEvent::ProfileUpserted {
+            profile: created.clone(),
+        });
         Ok(created)
     }
 
     pub async fn running_count(&self) -> usize {
         self.running.read().await.len()
-    }
-
-    fn resolve_kernel(&self, kernel_id: Option<&str>) -> Result<KernelEntry> {
-        let kernels = self.ensure_kernels_discovered()?;
-        if let Some(id) = kernel_id {
-            if let Some(found) = kernels.iter().find(|k| k.id == id) {
-                return Ok(found.clone());
-            }
-        }
-        kernels
-            .iter()
-            .find(|k| k.is_default)
-            .cloned()
-            .or_else(|| kernels.into_iter().next())
-            .ok_or_else(|| {
-                VeilError::Launcher(
-                    "no Chromium/Chrome kernel found; add one in Kernel Manager".to_string(),
-                )
-            })
     }
 
     /// Start an isolated Chromium instance for `id`.
@@ -412,15 +407,28 @@ impl ProfileManager {
             return Ok(existing.status.clone());
         }
 
-        let mut profile = self.storage.get_profile(id)?;
-        let kernel = self.resolve_kernel(profile.kernel_id.as_deref())?;
-        let kernel_path = PathBuf::from(&kernel.executable_path);
-        if !kernel_path.exists() {
-            return Err(VeilError::Launcher(format!(
-                "kernel binary not found at {}",
-                kernel_path.display()
-            )));
-        }
+        let storage = self.storage.clone();
+        let scanned_once = self.kernels_scanned_once.clone();
+        let events_tx = self.events_tx.clone();
+        let (mut profile, kernel, kernel_path) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let profile = storage.get_profile(id)?;
+            let kernel = resolve_kernel_with(
+                &storage,
+                &scanned_once,
+                &events_tx,
+                profile.kernel_id.as_deref(),
+            )?;
+            let kernel_path = PathBuf::from(&kernel.executable_path);
+            if !kernel_path.exists() {
+                return Err(VeilError::Launcher(format!(
+                    "kernel binary not found at {}",
+                    kernel_path.display()
+                )));
+            }
+            Ok((profile, kernel, kernel_path))
+        })
+        .await
+        .map_err(|e| VeilError::Internal(format!("blocking task join error: {e}")))??;
 
         // Optionally synchronize exit IP geo traits before launch (uses 15s TTL cache + concurrent probe race).
         if profile.proxy.protocol != ProxyProtocol::Direct && profile.proxy.sync_geo {
@@ -434,14 +442,20 @@ impl ProfileManager {
                         longitude: geo.longitude,
                         accuracy: 25.0,
                     });
-                    if let Ok(updated) = self.storage.update_profile(
-                        id,
-                        UpdateProfileRequest {
-                            fingerprint: Some(fp),
-                            ..Default::default()
-                        },
-                    ) {
-                        profile = updated;
+                    let storage = self.storage.clone();
+                    let update_res = tokio::task::spawn_blocking(move || {
+                        storage.update_profile(
+                            id,
+                            UpdateProfileRequest {
+                                fingerprint: Some(fp),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .await;
+                    if let Ok(Ok(updated)) = update_res {
+                        profile = updated.clone();
+                        self.emit_event(ManagerEvent::ProfileUpserted { profile: updated });
                     }
                 }
                 Err(err) => {
@@ -450,8 +464,34 @@ impl ProfileManager {
             }
         }
 
-        let paths = self.storage.dir_manager().ensure_profile_dirs(id)?;
-        let _ = seed_browser_preferences(&paths.user_data_dir, &profile.fingerprint);
+        let storage = self.storage.clone();
+        let profile_for_fs = profile.clone();
+        let kernel_kind = kernel.kind;
+        let paths = tokio::task::spawn_blocking(move || -> Result<_> {
+            let paths = storage.dir_manager().ensure_profile_dirs(id)?;
+            let _ = seed_browser_preferences(&paths.user_data_dir, &profile_for_fs.fingerprint);
+
+            match kernel_kind {
+                KernelKind::PatchedChromium => {
+                    write_native_patch_config(
+                        &paths.native_patch_config,
+                        &profile_for_fs.fingerprint,
+                    )?;
+                }
+                KernelKind::ChromiumForTesting => {
+                    if profile_for_fs.fingerprint.stealth_mode == StealthMode::Spoofed {
+                        write_stealth_extension(
+                            &paths.runtime_ext_dir,
+                            &profile_for_fs.fingerprint,
+                        )?;
+                    }
+                }
+                KernelKind::StandardChrome => {}
+            }
+            Ok(paths)
+        })
+        .await
+        .map_err(|e| VeilError::Internal(format!("blocking task join error: {e}")))??;
 
         // Start per-profile fail-closed local proxy gateway if proxy is configured.
         let mut proxy_handle = if profile.proxy.protocol != ProxyProtocol::Direct {
@@ -460,19 +500,6 @@ impl ProfileManager {
             None
         };
         let local_proxy_port = proxy_handle.as_ref().map(|h| h.port());
-
-        // Prepare stealth artifacts according to kernel capability & stealth mode.
-        match kernel.kind {
-            KernelKind::PatchedChromium => {
-                write_native_patch_config(&paths.native_patch_config, &profile.fingerprint)?;
-            }
-            KernelKind::ChromiumForTesting => {
-                if profile.fingerprint.stealth_mode == StealthMode::Spoofed {
-                    write_stealth_extension(&paths.runtime_ext_dir, &profile.fingerprint)?;
-                }
-            }
-            KernelKind::StandardChrome => {}
-        }
 
         // StandardChrome and ChromiumForTesting both attach CDP Emulation guard (covering timezone/locale/workers),
         // while StandardChrome also injects JS stealth via CDP in Spoofed mode because Chrome 137+ disables --load-extension.
@@ -679,6 +706,83 @@ impl ProfileManager {
     }
 }
 
+fn kernel_signature(list: &[KernelEntry]) -> Vec<(String, String, String, bool)> {
+    list.iter()
+        .map(|k| {
+            (
+                k.id.clone(),
+                k.executable_path.clone(),
+                k.version.clone(),
+                k.is_default,
+            )
+        })
+        .collect()
+}
+
+fn ensure_kernels_discovered_with(
+    storage: &Storage,
+    scanned_once: &AtomicBool,
+    events_tx: &broadcast::Sender<ManagerEvent>,
+) -> Result<Vec<KernelEntry>> {
+    let existing = storage.list_kernels()?;
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    if scanned_once.swap(true, Ordering::AcqRel) {
+        return Ok(existing);
+    }
+    rescan_kernels_with(storage, scanned_once, events_tx)
+}
+
+fn rescan_kernels_with(
+    storage: &Storage,
+    scanned_once: &AtomicBool,
+    events_tx: &broadcast::Sender<ManagerEvent>,
+) -> Result<Vec<KernelEntry>> {
+    scanned_once.store(true, Ordering::Release);
+    let before = storage.list_kernels()?;
+    let before_sig = kernel_signature(&before);
+    let has_default = before.iter().any(|k| k.is_default);
+
+    let discovered = discover_system_kernels();
+    for (idx, mut entry) in discovered.into_iter().enumerate() {
+        if has_default || idx > 0 {
+            entry.is_default = false;
+        }
+        let _ = storage.upsert_kernel(&entry);
+    }
+
+    let list = storage.list_kernels()?;
+    if kernel_signature(&list) != before_sig {
+        let _ = events_tx.send(ManagerEvent::KernelsChanged);
+    }
+    Ok(list)
+}
+
+fn resolve_kernel_with(
+    storage: &Storage,
+    scanned_once: &AtomicBool,
+    events_tx: &broadcast::Sender<ManagerEvent>,
+    kernel_id: Option<&str>,
+) -> Result<KernelEntry> {
+    let kernels = ensure_kernels_discovered_with(storage, scanned_once, events_tx)?;
+    if let Some(id) = kernel_id {
+        if let Some(found) = kernels.iter().find(|k| k.id == id) {
+            return Ok(found.clone());
+        }
+    }
+    kernels
+        .iter()
+        .find(|k| k.is_default)
+        .cloned()
+        .or_else(|| kernels.into_iter().next())
+        .ok_or_else(|| {
+            VeilError::Launcher(
+                "no Chromium/Chrome kernel found; add one in Kernel Manager".to_string(),
+            )
+        })
+}
+
 fn allocate_ephemeral_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
@@ -763,13 +867,56 @@ mod tests {
             })
             .unwrap();
 
-        assert!(matches!(rx.recv().await.unwrap(), ManagerEvent::ProfilesChanged));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            ManagerEvent::ProfileUpserted { profile } if profile.id == created.id
+        ));
 
         let stopped = manager.batch_stop_profiles(vec![created.id]).await;
         assert_eq!(stopped, 0);
 
         manager.delete_profile(created.id).await.unwrap();
-        assert!(matches!(rx.recv().await.unwrap(), ManagerEvent::ProfilesChanged));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            ManagerEvent::ProfileDeleted { profile_id } if profile_id == created.id
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_kernels_discovered_does_not_loop_or_emit_when_unchanged() {
+        let dir = std::env::temp_dir().join(format!("veil-mgr-kernel-test-{}", Uuid::new_v4()));
+        let storage = Storage::open(&dir).unwrap();
+        let manager = ProfileManager::new(storage);
+        let mut rx = manager.subscribe_events();
+
+        let first = manager.ensure_kernels_discovered().unwrap();
+        // Drain any initial event if the test machine happens to have system browsers installed.
+        let mut initial_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ManagerEvent::KernelsChanged) {
+                initial_events += 1;
+            }
+        }
+        assert!(initial_events <= 1);
+        if first.is_empty() {
+            assert_eq!(initial_events, 0);
+        }
+
+        // Subsequent ensure and rescan with identical kernel state must not emit KernelsChanged.
+        let second = manager.ensure_kernels_discovered().unwrap();
+        assert_eq!(second.len(), first.len());
+        let third = manager.rescan_kernels().unwrap();
+        assert_eq!(third.len(), first.len());
+
+        let mut follow_up_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ManagerEvent::KernelsChanged) {
+                follow_up_events += 1;
+            }
+        }
+        assert_eq!(follow_up_events, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

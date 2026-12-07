@@ -167,66 +167,106 @@ async fn send_flat_cmd(
         .map_err(|e| VeilError::Launcher(format!("CDP flush {method} failed: {e}")))
 }
 
+struct PreparedCdpConfig {
+    ua_override_params: Value,
+    timezone_params: Option<Value>,
+    locale_params: Option<Value>,
+    geo_params: Option<Value>,
+    hc_params: Value,
+}
+
+impl PreparedCdpConfig {
+    fn from_fingerprint(fp: &FingerprintConfig) -> Self {
+        let accept_lang = if fp.languages.is_empty() {
+            "en-US,en".to_string()
+        } else {
+            fp.languages.join(",")
+        };
+        let ua_override_params = json!({
+            "userAgent": fp.user_agent,
+            "acceptLanguage": accept_lang,
+            "platform": fp.platform,
+            "userAgentMetadata": build_user_agent_metadata(fp),
+        });
+        let timezone_params = (!fp.timezone.trim().is_empty())
+            .then(|| json!({ "timezoneId": fp.timezone }));
+        let locale_params = fp
+            .languages
+            .first()
+            .map(|locale| json!({ "locale": locale }));
+        let geo_params = fp.geolocation.as_ref().map(|geo| {
+            json!({
+                "latitude": geo.latitude,
+                "longitude": geo.longitude,
+                "accuracy": geo.accuracy.max(10.0),
+            })
+        });
+        let hc_params = json!({ "hardwareConcurrency": fp.hardware_concurrency });
+
+        Self {
+            ua_override_params,
+            timezone_params,
+            locale_params,
+            geo_params,
+            hc_params,
+        }
+    }
+}
+
+fn auto_attach_params() -> Value {
+    json!({
+        "autoAttach": true,
+        "waitForDebuggerOnStart": false,
+        "flatten": true
+    })
+}
+
 async fn apply_emulation_overrides(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     next_id: &mut u64,
     session_id: &str,
-    fp: &FingerprintConfig,
+    cfg: &PreparedCdpConfig,
 ) -> Result<()> {
-    let accept_lang = if fp.languages.is_empty() {
-        "en-US,en".to_string()
-    } else {
-        fp.languages.join(",")
-    };
     feed_flat_cmd(
         ws,
         next_id,
         Some(session_id),
         "Emulation.setUserAgentOverride",
-        json!({
-            "userAgent": fp.user_agent,
-            "acceptLanguage": accept_lang,
-            "platform": fp.platform,
-            "userAgentMetadata": build_user_agent_metadata(fp),
-        }),
+        cfg.ua_override_params.clone(),
     )
     .await?;
 
-    if !fp.timezone.trim().is_empty() {
+    if let Some(tz) = &cfg.timezone_params {
         feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
             "Emulation.setTimezoneOverride",
-            json!({ "timezoneId": fp.timezone }),
+            tz.clone(),
         )
         .await?;
     }
 
-    if let Some(locale) = fp.languages.first() {
+    if let Some(locale) = &cfg.locale_params {
         feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
             "Emulation.setLocaleOverride",
-            json!({ "locale": locale }),
+            locale.clone(),
         )
         .await?;
     }
 
-    if let Some(geo) = &fp.geolocation {
+    if let Some(geo) = &cfg.geo_params {
         feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
             "Emulation.setGeolocationOverride",
-            json!({
-                "latitude": geo.latitude,
-                "longitude": geo.longitude,
-                "accuracy": geo.accuracy.max(10.0),
-            }),
+            geo.clone(),
         )
         .await?;
     }
@@ -236,7 +276,7 @@ async fn apply_emulation_overrides(
         next_id,
         Some(session_id),
         "Emulation.setHardwareConcurrencyOverride",
-        json!({ "hardwareConcurrency": fp.hardware_concurrency }),
+        cfg.hc_params.clone(),
     )
     .await?;
 
@@ -249,14 +289,17 @@ async fn apply_to_page_or_frame(
     >,
     next_id: &mut u64,
     session_id: &str,
-    fp: &FingerprintConfig,
+    cfg: &PreparedCdpConfig,
+    is_page: bool,
     script: &str,
     inject_js: bool,
     resume_debugger: bool,
     navigate_to: Option<&str>,
 ) -> Result<()> {
-    // Enable Page domain + nested autoAttach (covers child iframes and Web Workers) without Runtime.enable.
-    feed_flat_cmd(ws, next_id, Some(session_id), "Page.enable", json!({})).await?;
+    // Enable Page domain + nested autoAttach only for top-level pages; avoid pausing child frames/workers.
+    if is_page {
+        feed_flat_cmd(ws, next_id, Some(session_id), "Page.enable", json!({})).await?;
+    }
     if inject_js && !script.is_empty() {
         feed_flat_cmd(
             ws,
@@ -268,20 +311,18 @@ async fn apply_to_page_or_frame(
         .await?;
     }
 
-    apply_emulation_overrides(ws, next_id, session_id, fp).await?;
+    apply_emulation_overrides(ws, next_id, session_id, cfg).await?;
 
-    feed_flat_cmd(
-        ws,
-        next_id,
-        Some(session_id),
-        "Target.setAutoAttach",
-        json!({
-            "autoAttach": true,
-            "waitForDebuggerOnStart": true,
-            "flatten": true
-        }),
-    )
-    .await?;
+    if is_page {
+        feed_flat_cmd(
+            ws,
+            next_id,
+            Some(session_id),
+            "Target.setAutoAttach",
+            auto_attach_params(),
+        )
+        .await?;
+    }
 
     if resume_debugger {
         feed_flat_cmd(
@@ -327,19 +368,16 @@ pub async fn spawn_cdp_stealth_guard(
 
     let script = build_stealth_script(&fp);
     let worker_script = build_worker_stealth_script(&fp);
+    let prepared_cfg = PreparedCdpConfig::from_fingerprint(&fp);
     let mut next_id = 0u64;
 
-    // Auto-attach all existing and newly created targets with waitForDebuggerOnStart=true.
+    // Auto-attach all existing and newly created targets without pausing on debugger start.
     send_flat_cmd(
         &mut ws,
         &mut next_id,
         None,
         "Target.setAutoAttach",
-        json!({
-            "autoAttach": true,
-            "waitForDebuggerOnStart": true,
-            "flatten": true
-        }),
+        auto_attach_params(),
     )
     .await?;
     let auto_attach_cmd_id = next_id;
@@ -396,7 +434,8 @@ pub async fn spawn_cdp_stealth_guard(
                                     }
 
                                     if target_type == "page" || target_type == "iframe" {
-                                        let is_first_page = target_type == "page" && !navigated_initial;
+                                        let is_page = target_type == "page";
+                                        let is_first_page = is_page && !navigated_initial;
                                         let nav = if is_first_page {
                                             navigated_initial = true;
                                             initial_navigate_url.as_deref()
@@ -407,7 +446,8 @@ pub async fn spawn_cdp_stealth_guard(
                                             &mut ws,
                                             &mut next_id,
                                             session_id,
-                                            &fp,
+                                            &prepared_cfg,
+                                            is_page,
                                             &script,
                                             inject_js_via_cdp,
                                             waiting,
@@ -416,11 +456,11 @@ pub async fn spawn_cdp_stealth_guard(
                                             warn!("failed to apply stealth to CDP {target_type}: {err}");
                                         } else if nav.is_some() {
                                             last_nav_cmd_id = Some(next_id);
-                                        } else if last_nav_cmd_id.is_none() && target_type == "page" {
+                                        } else if last_nav_cmd_id.is_none() && is_page {
                                             last_nav_cmd_id = Some(next_id);
                                         }
                                     } else if matches!(target_type, "worker" | "service_worker" | "shared_worker") {
-                                        if let Err(err) = apply_emulation_overrides(&mut ws, &mut next_id, session_id, &fp).await {
+                                        if let Err(err) = apply_emulation_overrides(&mut ws, &mut next_id, session_id, &prepared_cfg).await {
                                             warn!("failed to apply emulation overrides to CDP {target_type}: {err}");
                                         }
                                         let _ = feed_flat_cmd(
@@ -428,11 +468,7 @@ pub async fn spawn_cdp_stealth_guard(
                                             &mut next_id,
                                             Some(session_id),
                                             "Target.setAutoAttach",
-                                            json!({
-                                                "autoAttach": true,
-                                                "waitForDebuggerOnStart": true,
-                                                "flatten": true
-                                            }),
+                                            auto_attach_params(),
                                         ).await;
                                         if !worker_script.is_empty() {
                                             let _ = feed_flat_cmd(
@@ -503,5 +539,48 @@ pub async fn spawn_cdp_stealth_guard(
         _ => Ok(CdpGuardHandle {
             shutdown_tx: Some(shutdown_tx),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veil_core::{FingerprintGenerator, GeoLocation};
+
+    #[test]
+    fn auto_attach_does_not_pause_targets_on_start() {
+        let params = auto_attach_params();
+        assert_eq!(params["autoAttach"], json!(true));
+        assert_eq!(params["waitForDebuggerOnStart"], json!(false));
+        assert_eq!(params["flatten"], json!(true));
+    }
+
+    #[test]
+    fn precomputes_cdp_emulation_payloads() {
+        let mut fp = FingerprintGenerator::generate(777, OsType::Windows, 136);
+        fp.geolocation = Some(GeoLocation {
+            latitude: 37.7749,
+            longitude: -122.4194,
+            accuracy: 5.0,
+        });
+        let cfg = PreparedCdpConfig::from_fingerprint(&fp);
+        assert_eq!(cfg.ua_override_params["userAgent"], json!(fp.user_agent));
+        assert_eq!(cfg.timezone_params, Some(json!({ "timezoneId": fp.timezone })));
+        assert_eq!(
+            cfg.locale_params,
+            fp.languages.first().map(|l| json!({ "locale": l }))
+        );
+        assert_eq!(
+            cfg.geo_params,
+            Some(json!({
+                "latitude": 37.7749,
+                "longitude": -122.4194,
+                "accuracy": 10.0,
+            }))
+        );
+        assert_eq!(
+            cfg.hc_params,
+            json!({ "hardwareConcurrency": fp.hardware_concurrency })
+        );
     }
 }

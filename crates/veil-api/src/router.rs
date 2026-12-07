@@ -85,6 +85,17 @@ pub async fn spawn_api_server(
     Ok(local_addr)
 }
 
+async fn run_blocking<F, T>(f: F) -> std::result::Result<T, ApiError>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError(VeilError::Internal(format!("blocking task join error: {e}"))))?
+        .map_err(ApiError)
+}
+
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
@@ -104,7 +115,8 @@ async fn create_profile(
     State(state): State<AppState>,
     Json(req): Json<CreateProfileRequest>,
 ) -> std::result::Result<(StatusCode, Json<Profile>), ApiError> {
-    let profile = state.manager.create_profile(req)?;
+    let manager = state.manager.clone();
+    let profile = run_blocking(move || manager.create_profile(req)).await?;
     Ok((StatusCode::CREATED, Json(profile)))
 }
 
@@ -157,21 +169,24 @@ async fn clone_profile(
     body: Option<Json<CloneProfileRequest>>,
 ) -> std::result::Result<(StatusCode, Json<Profile>), ApiError> {
     let custom_name = body.and_then(|b| b.0.name);
-    let cloned = state.manager.clone_profile(id, custom_name)?;
+    let manager = state.manager.clone();
+    let cloned = run_blocking(move || manager.clone_profile(id, custom_name)).await?;
     Ok((StatusCode::CREATED, Json(cloned)))
 }
 
 async fn list_templates(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<Vec<ProfileTemplate>>, ApiError> {
-    Ok(Json(state.manager.list_templates()?))
+    let manager = state.manager.clone();
+    Ok(Json(run_blocking(move || manager.list_templates()).await?))
 }
 
 async fn create_template(
     State(state): State<AppState>,
     Json(req): Json<CreateTemplateRequest>,
 ) -> std::result::Result<(StatusCode, Json<ProfileTemplate>), ApiError> {
-    let tpl = state.manager.create_template(req)?;
+    let manager = state.manager.clone();
+    let tpl = run_blocking(move || manager.create_template(req)).await?;
     Ok((StatusCode::CREATED, Json(tpl)))
 }
 
@@ -180,7 +195,8 @@ async fn update_template(
     Path(id): Path<String>,
     Json(patch): Json<UpdateTemplateRequest>,
 ) -> std::result::Result<Json<ProfileTemplate>, ApiError> {
-    let tpl = state.manager.update_template(&id, patch)?;
+    let manager = state.manager.clone();
+    let tpl = run_blocking(move || manager.update_template(&id, patch)).await?;
     Ok(Json(tpl))
 }
 
@@ -188,7 +204,8 @@ async fn delete_template(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    state.manager.delete_template(&id)?;
+    let manager = state.manager.clone();
+    run_blocking(move || manager.delete_template(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -198,22 +215,24 @@ async fn instantiate_template(
     body: Option<Json<InstantiateTemplateRequest>>,
 ) -> std::result::Result<(StatusCode, Json<Profile>), ApiError> {
     let custom_name = body.and_then(|b| b.0.name);
-    let profile = state.manager.create_profile_from_template(&id, custom_name)?;
+    let manager = state.manager.clone();
+    let profile = run_blocking(move || manager.create_profile_from_template(&id, custom_name)).await?;
     Ok((StatusCode::CREATED, Json(profile)))
 }
 
 async fn generate_fingerprint(
     State(state): State<AppState>,
     Json(body): Json<GenerateFingerprintBody>,
-) -> Json<GenerateFingerprintResponse> {
-    let (fingerprint, warnings) =
-        state
-            .manager
-            .generate_fingerprint(body.seed, body.os, body.browser_major);
-    Json(GenerateFingerprintResponse {
+) -> std::result::Result<Json<GenerateFingerprintResponse>, ApiError> {
+    let manager = state.manager.clone();
+    let (fingerprint, warnings) = run_blocking(move || {
+        Ok(manager.generate_fingerprint(body.seed, body.os, body.browser_major))
+    })
+    .await?;
+    Ok(Json(GenerateFingerprintResponse {
         fingerprint,
         warnings,
-    })
+    }))
 }
 
 async fn probe_proxy(
@@ -232,37 +251,43 @@ async fn import_proxies(
     State(state): State<AppState>,
     Json(body): Json<ImportProxyBody>,
 ) -> std::result::Result<Json<Vec<DetectedProxy>>, ApiError> {
-    let items = state
-        .manager
-        .import_proxies(&body.content, body.filename.as_deref())?;
+    let manager = state.manager.clone();
+    let items = run_blocking(move || {
+        manager.import_proxies(&body.content, body.filename.as_deref())
+    })
+    .await?;
     Ok(Json(items))
 }
 
 async fn list_kernels(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<Vec<KernelEntry>>, ApiError> {
-    Ok(Json(state.manager.ensure_kernels_discovered()?))
+    let manager = state.manager.clone();
+    Ok(Json(run_blocking(move || manager.list_kernels()).await?))
 }
 
 async fn add_kernel(
     State(state): State<AppState>,
     Json(req): Json<AddKernelRequest>,
 ) -> std::result::Result<(StatusCode, Json<KernelEntry>), ApiError> {
-    let entry = state.manager.add_kernel(req)?;
+    let manager = state.manager.clone();
+    let entry = run_blocking(move || manager.add_kernel(req)).await?;
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
 async fn rescan_kernels(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<Vec<KernelEntry>>, ApiError> {
-    Ok(Json(state.manager.rescan_kernels()?))
+    let manager = state.manager.clone();
+    Ok(Json(run_blocking(move || manager.rescan_kernels()).await?))
 }
 
 async fn set_default_kernel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    state.manager.set_default_kernel(&id)?;
+    let manager = state.manager.clone();
+    run_blocking(move || manager.set_default_kernel(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -270,7 +295,8 @@ async fn delete_kernel(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    state.manager.delete_kernel(&id)?;
+    let manager = state.manager.clone();
+    run_blocking(move || manager.delete_kernel(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
