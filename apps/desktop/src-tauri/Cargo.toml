@@ -23,3 +23,6 @@ veil-api = { path = "../../../crates/veil-api" }
 veil-core = { path = "../../../crates/veil-core" }
 veil-launcher = { path = "../../../crates/veil-launcher" }
 veil-storage = { path = "../../../crates/veil-storage" }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

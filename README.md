@@ -44,6 +44,16 @@ pnpm install
 pnpm tauri dev
 ```
 
+### 构建桌面客户端（独立 Release）
+
+```powershell
+Set-Location apps/desktop
+pnpm install
+pnpm tauri build --no-bundle
+```
+
+独立可执行文件默认输出到 `target/release/veil-desktop.exe`（如需生成 MSI / NSIS 安装包，可运行 `pnpm tauri build`；如在 `pnpm build` 后直接调用 `cargo`，需加上 `--features custom-protocol`）。
+
 ### 启动本地 API / CLI
 
 ```powershell
