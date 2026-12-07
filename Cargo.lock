@@ -4555,7 +4555,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "veil-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "serde",
@@ -4570,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "veil-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4587,7 +4587,7 @@ dependencies = [
 
 [[package]]
 name = "veil-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -4620,7 +4620,7 @@ dependencies = [
 
 [[package]]
 name = "veil-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -4640,7 +4640,7 @@ dependencies = [
 
 [[package]]
 name = "veil-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "reqwest 0.12.28",
@@ -4653,7 +4653,7 @@ dependencies = [
 
 [[package]]
 name = "veil-stealth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4662,7 +4662,7 @@ dependencies = [
 
 [[package]]
 name = "veil-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "directories",
