@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock};
+use futures_util::future::join_all;
+use serde::Serialize;
+use tokio::process::Command;
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock, Semaphore};
 use tracing::{info, warn};
 use uuid::Uuid;
 use veil_core::{
@@ -17,23 +19,36 @@ use veil_core::{
     UpdateProfileRequest, UpdateTemplateRequest, VeilError,
 };
 use veil_proxy::{
-    detect_local_proxies, parse_proxy_config_text, probe_proxy, LocalProxyHandle,
+    detect_local_proxies, parse_proxy_config_text, probe_proxy, probe_proxy_cached,
     LocalProxyServer,
 };
 use veil_stealth::{write_native_patch_config, write_stealth_extension};
 use veil_storage::Storage;
-
-use std::path::Path;
 
 use crate::args::{build_launch_args, LaunchArgsInput};
 use crate::cdp::{spawn_cdp_stealth_guard, wait_for_cdp_endpoint, CdpGuardHandle};
 use crate::downloader::{start_cft_download, KernelDownloadStatus};
 use crate::kernel::{discover_system_kernels, infer_kernel_kind, parse_major_version, probe_binary_version};
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ManagerEvent {
+    ProfileStarted { status: RuntimeProfileStatus },
+    ProfileStopped { profile_id: Uuid },
+    ProfilesChanged,
+    TemplatesChanged,
+    KernelsChanged,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchStartResult {
+    pub profile_id: Uuid,
+    pub status: Option<RuntimeProfileStatus>,
+    pub error: Option<String>,
+}
+
 struct RunningInstance {
-    child: Arc<Mutex<Child>>,
-    proxy_handle: Arc<Mutex<Option<LocalProxyHandle>>>,
-    cdp_guard: Arc<Mutex<Option<CdpGuardHandle>>>,
+    kill_tx: Arc<Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>>,
     status: RuntimeProfileStatus,
 }
 
@@ -41,15 +56,26 @@ pub struct ProfileManager {
     storage: Storage,
     running: Arc<RwLock<HashMap<Uuid, RunningInstance>>>,
     download_status: Arc<RwLock<KernelDownloadStatus>>,
+    events_tx: broadcast::Sender<ManagerEvent>,
 }
 
 impl ProfileManager {
     pub fn new(storage: Storage) -> Self {
+        let (events_tx, _) = broadcast::channel(128);
         Self {
             storage,
             running: Arc::new(RwLock::new(HashMap::new())),
             download_status: Arc::new(RwLock::new(KernelDownloadStatus::default())),
+            events_tx,
         }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ManagerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn emit_event(&self, event: ManagerEvent) {
+        let _ = self.events_tx.send(event);
     }
 
     pub async fn start_cft_download(&self) -> Result<KernelDownloadStatus> {
@@ -87,7 +113,9 @@ impl ProfileManager {
             }
             let _ = self.storage.upsert_kernel(&entry);
         }
-        self.storage.list_kernels()
+        let list = self.storage.list_kernels()?;
+        self.emit_event(ManagerEvent::KernelsChanged);
+        Ok(list)
     }
 
     pub fn list_kernels(&self) -> Result<Vec<KernelEntry>> {
@@ -128,15 +156,21 @@ impl ProfileManager {
             created_at: Utc::now(),
         };
 
-        self.storage.upsert_kernel(&entry)
+        let saved = self.storage.upsert_kernel(&entry)?;
+        self.emit_event(ManagerEvent::KernelsChanged);
+        Ok(saved)
     }
 
     pub fn set_default_kernel(&self, id: &str) -> Result<()> {
-        self.storage.set_default_kernel(id)
+        self.storage.set_default_kernel(id)?;
+        self.emit_event(ManagerEvent::KernelsChanged);
+        Ok(())
     }
 
     pub fn delete_kernel(&self, id: &str) -> Result<()> {
-        self.storage.delete_kernel(id)
+        self.storage.delete_kernel(id)?;
+        self.emit_event(ManagerEvent::KernelsChanged);
+        Ok(())
     }
 
     pub fn default_browser_major(&self) -> u32 {
@@ -179,18 +213,24 @@ impl ProfileManager {
     pub fn create_profile(&self, req: CreateProfileRequest) -> Result<Profile> {
         let major = self.default_browser_major();
         let profile = req.into_profile(major);
-        self.storage.create_profile(&profile)
+        let created = self.storage.create_profile(&profile)?;
+        self.emit_event(ManagerEvent::ProfilesChanged);
+        Ok(created)
     }
 
     pub async fn update_profile(&self, id: Uuid, patch: UpdateProfileRequest) -> Result<Profile> {
-        self.storage.update_profile(id, patch)
+        let updated = self.storage.update_profile(id, patch)?;
+        self.emit_event(ManagerEvent::ProfilesChanged);
+        Ok(updated)
     }
 
     pub async fn delete_profile(&self, id: Uuid) -> Result<()> {
         if self.running.read().await.contains_key(&id) {
             self.stop_profile(id).await?;
         }
-        self.storage.delete_profile(id)
+        self.storage.delete_profile(id)?;
+        self.emit_event(ManagerEvent::ProfilesChanged);
+        Ok(())
     }
 
     pub fn generate_fingerprint(
@@ -238,21 +278,27 @@ impl ProfileManager {
     }
 
     pub fn create_template(&self, req: CreateTemplateRequest) -> Result<ProfileTemplate> {
-        self.storage.create_template(req)
+        let created = self.storage.create_template(req)?;
+        self.emit_event(ManagerEvent::TemplatesChanged);
+        Ok(created)
     }
 
     pub fn update_template(&self, id: &str, patch: UpdateTemplateRequest) -> Result<ProfileTemplate> {
         if builtin_templates().iter().any(|t| t.id == id) {
             return Err(VeilError::Validation("内置预设模板不支持修改，可新建自定义模板".to_string()));
         }
-        self.storage.update_template(id, patch)
+        let updated = self.storage.update_template(id, patch)?;
+        self.emit_event(ManagerEvent::TemplatesChanged);
+        Ok(updated)
     }
 
     pub fn delete_template(&self, id: &str) -> Result<()> {
         if builtin_templates().iter().any(|t| t.id == id) {
             return Err(VeilError::Validation("内置预设模板不可删除".to_string()));
         }
-        self.storage.delete_template(id)
+        self.storage.delete_template(id)?;
+        self.emit_event(ManagerEvent::TemplatesChanged);
+        Ok(())
     }
 
     pub fn create_profile_from_template(
@@ -291,7 +337,9 @@ impl ProfileManager {
             extensions: vec![],
             start_url: tpl.start_url,
         };
-        self.storage.create_profile(&req.into_profile(major))
+        let created = self.storage.create_profile(&req.into_profile(major))?;
+        self.emit_event(ManagerEvent::ProfilesChanged);
+        Ok(created)
     }
 
     pub fn clone_profile(&self, id: Uuid, custom_name: Option<String>) -> Result<Profile> {
@@ -326,7 +374,9 @@ impl ProfileManager {
             extensions: src.extensions,
             start_url: src.start_url,
         };
-        self.storage.create_profile(&req.into_profile(major))
+        let created = self.storage.create_profile(&req.into_profile(major))?;
+        self.emit_event(ManagerEvent::ProfilesChanged);
+        Ok(created)
     }
 
     pub async fn running_count(&self) -> usize {
@@ -372,9 +422,9 @@ impl ProfileManager {
             )));
         }
 
-        // Optionally synchronize exit IP geo traits before launch (graceful fallback on probe error).
+        // Optionally synchronize exit IP geo traits before launch (uses 15s TTL cache + concurrent probe race).
         if profile.proxy.protocol != ProxyProtocol::Direct && profile.proxy.sync_geo {
-            match probe_proxy(&profile.proxy).await {
+            match probe_proxy_cached(&profile.proxy).await {
                 Ok(geo) => {
                     let mut fp = profile.fingerprint.clone();
                     fp.timezone = geo.timezone;
@@ -459,7 +509,7 @@ impl ProfileManager {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
                 if let Some(mut h) = proxy_handle.take() {
@@ -473,9 +523,7 @@ impl ProfileManager {
         };
 
         let pid = child.id();
-        let child_arc = Arc::new(Mutex::new(child));
-        let proxy_arc = Arc::new(Mutex::new(proxy_handle));
-        let mut cdp_guard_handle = None;
+        let mut cdp_guard_handle: Option<CdpGuardHandle> = None;
 
         let mut ws_endpoint = None;
         if let Some(port) = cdp_port {
@@ -502,9 +550,9 @@ impl ProfileManager {
                 }
                 Err(err) => {
                     // Cleanup child and proxy if CDP failed to initialize
-                    let mut c = child_arc.lock().await;
-                    let _ = c.kill().await;
-                    if let Some(mut h) = proxy_arc.lock().await.take() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(mut h) = proxy_handle.take() {
                         h.stop();
                     }
                     return Err(err);
@@ -512,7 +560,7 @@ impl ProfileManager {
             }
         }
 
-        let cdp_guard_arc = Arc::new(Mutex::new(cdp_guard_handle));
+        let (kill_tx, mut kill_rx) = oneshot::channel::<oneshot::Sender<()>>();
 
         let status = RuntimeProfileStatus {
             profile_id: id,
@@ -529,37 +577,40 @@ impl ProfileManager {
             map.insert(
                 id,
                 RunningInstance {
-                    child: child_arc.clone(),
-                    proxy_handle: proxy_arc.clone(),
-                    cdp_guard: cdp_guard_arc.clone(),
+                    kill_tx: Arc::new(Mutex::new(Some(kill_tx))),
                     status: status.clone(),
                 },
             );
         }
+        self.emit_event(ManagerEvent::ProfileStarted {
+            status: status.clone(),
+        });
 
-        // Background reaper: cleans up proxy port & runtime state when user closes browser window.
+        // Event-driven background reaper: zero polling overhead, instant exit notification.
         let running_ref = self.running.clone();
+        let events_tx = self.events_tx.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let exited = {
-                    let mut c = child_arc.lock().await;
-                    match c.try_wait() {
-                        Ok(Some(_)) | Err(_) => true,
-                        Ok(None) => false,
-                    }
-                };
-                if exited {
-                    if let Some(mut g) = cdp_guard_arc.lock().await.take() {
-                        g.stop();
-                    }
-                    if let Some(mut h) = proxy_arc.lock().await.take() {
-                        h.stop();
-                    }
-                    running_ref.write().await.remove(&id);
-                    info!("profile {} browser exited and resources cleaned up", id);
-                    break;
+            let ack = tokio::select! {
+                _ = child.wait() => None,
+                ack_res = &mut kill_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    ack_res.ok()
                 }
+            };
+            if let Some(mut g) = cdp_guard_handle.take() {
+                g.stop();
+            }
+            if let Some(mut h) = proxy_handle.take() {
+                h.stop();
+            }
+            let removed = running_ref.write().await.remove(&id).is_some();
+            let _ = events_tx.send(ManagerEvent::ProfileStopped { profile_id: id });
+            if removed {
+                info!("profile {} browser exited and resources cleaned up", id);
+            }
+            if let Some(tx) = ack {
+                let _ = tx.send(());
             }
         });
 
@@ -572,27 +623,59 @@ impl ProfileManager {
             return Ok(());
         };
 
-        if let Some(mut guard) = inst.cdp_guard.lock().await.take() {
-            guard.stop();
-        }
-
-        {
-            let mut child = inst.child.lock().await;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-
-        if let Some(mut handle) = inst.proxy_handle.lock().await.take() {
-            handle.stop();
+        if let Some(kill_tx) = inst.kill_tx.lock().await.take() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if kill_tx.send(ack_tx).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(5), ack_rx).await;
+            }
         }
         Ok(())
     }
 
-    pub async fn shutdown_all(&self) {
-        let ids: Vec<Uuid> = self.running.read().await.keys().copied().collect();
-        for id in ids {
-            let _ = self.stop_profile(id).await;
+    pub async fn batch_start_profiles(
+        &self,
+        ids: Vec<Uuid>,
+        options: StartProfileOptions,
+    ) -> Vec<BatchStartResult> {
+        let sem = Arc::new(Semaphore::new(4));
+        let futs = ids.into_iter().map(|id| {
+            let sem = sem.clone();
+            let opts = options.clone();
+            async move {
+                let _permit = sem.acquire_owned().await;
+                match self.start_profile(id, opts).await {
+                    Ok(status) => BatchStartResult {
+                        profile_id: id,
+                        status: Some(status),
+                        error: None,
+                    },
+                    Err(err) => BatchStartResult {
+                        profile_id: id,
+                        status: None,
+                        error: Some(err.to_string()),
+                    },
+                }
+            }
+        });
+        join_all(futs).await
+    }
+
+    pub async fn batch_stop_profiles(&self, ids: Vec<Uuid>) -> usize {
+        let active_ids: Vec<Uuid> = {
+            let map = self.running.read().await;
+            ids.into_iter().filter(|id| map.contains_key(id)).collect()
+        };
+        let count = active_ids.len();
+        if count == 0 {
+            return 0;
         }
+        join_all(active_ids.into_iter().map(|id| self.stop_profile(id))).await;
+        count
+    }
+
+    pub async fn shutdown_all(&self) -> usize {
+        let ids: Vec<Uuid> = self.running.read().await.keys().copied().collect();
+        self.batch_stop_profiles(ids).await
     }
 }
 
@@ -651,4 +734,43 @@ fn seed_browser_preferences(user_data_dir: &Path, fp: &FingerprintConfig) -> Res
 
     std::fs::write(&prefs_path, serde_json::to_string(&root).unwrap_or_default())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn emits_events_and_handles_batch_stop() {
+        let dir = std::env::temp_dir().join(format!("veil-mgr-test-{}", Uuid::new_v4()));
+        let storage = Storage::open(&dir).unwrap();
+        let manager = ProfileManager::new(storage);
+        let mut rx = manager.subscribe_events();
+
+        let created = manager
+            .create_profile(CreateProfileRequest {
+                name: "Test Profile".to_string(),
+                group_name: "Default".to_string(),
+                notes: String::new(),
+                proxy: ProxyConfig::default(),
+                fingerprint: None,
+                os: OsType::Windows,
+                seed: Some(42),
+                browser_major: Some(158),
+                kernel_id: None,
+                extensions: vec![],
+                start_url: None,
+            })
+            .unwrap();
+
+        assert!(matches!(rx.recv().await.unwrap(), ManagerEvent::ProfilesChanged));
+
+        let stopped = manager.batch_stop_profiles(vec![created.id]).await;
+        assert_eq!(stopped, 0);
+
+        manager.delete_profile(created.id).await.unwrap();
+        assert!(matches!(rx.recv().await.unwrap(), ManagerEvent::ProfilesChanged));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

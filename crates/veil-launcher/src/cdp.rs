@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -24,14 +25,6 @@ struct VersionResp {
     web_socket_debugger_url: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct TargetInfo {
-    #[serde(rename = "type")]
-    target_type: String,
-    #[serde(rename = "webSocketDebuggerUrl")]
-    web_socket_debugger_url: Option<String>,
-}
-
 pub struct CdpGuardHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -50,33 +43,37 @@ impl Drop for CdpGuardHandle {
     }
 }
 
-/// Poll CDP `/json/version` and `/json/list` until both browser and page WebSocket URLs are ready.
-pub async fn wait_for_cdp_endpoint(port: u16, timeout: Duration) -> Result<CdpEndpoints> {
+static CDP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn cdp_http_client() -> Result<&'static reqwest::Client> {
+    if let Some(c) = CDP_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| VeilError::Launcher(e.to_string()))?;
+    let _ = CDP_HTTP_CLIENT.set(client);
+    Ok(CDP_HTTP_CLIENT.get().expect("initialized"))
+}
 
+/// Poll CDP `/json/version` until the browser WebSocket URL is ready.
+pub async fn wait_for_cdp_endpoint(port: u16, timeout: Duration) -> Result<CdpEndpoints> {
+    let client = cdp_http_client()?;
     let deadline = tokio::time::Instant::now() + timeout;
     let version_url = format!("http://127.0.0.1:{port}/json/version");
-    let list_url = format!("http://127.0.0.1:{port}/json/list");
+    let intervals_ms = [15u64, 25, 40, 60];
+    let mut attempt = 0usize;
 
     loop {
         if let Ok(v_resp) = client.get(&version_url).send().await {
             if let Ok(ver) = v_resp.json::<VersionResp>().await {
-                if let Ok(l_resp) = client.get(&list_url).send().await {
-                    if let Ok(targets) = l_resp.json::<Vec<TargetInfo>>().await {
-                        if let Some(page) = targets
-                            .into_iter()
-                            .find(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
-                        {
-                            return Ok(CdpEndpoints {
-                                browser_ws_url: ver.web_socket_debugger_url,
-                                page_ws_url: page.web_socket_debugger_url.unwrap(),
-                            });
-                        }
-                    }
+                if !ver.web_socket_debugger_url.is_empty() {
+                    return Ok(CdpEndpoints {
+                        browser_ws_url: ver.web_socket_debugger_url,
+                        page_ws_url: String::new(),
+                    });
                 }
             }
         }
@@ -86,7 +83,9 @@ pub async fn wait_for_cdp_endpoint(port: u16, timeout: Duration) -> Result<CdpEn
                 "timed out waiting for Chromium CDP endpoint on port {port}"
             )));
         }
-        sleep(Duration::from_millis(120)).await;
+        let delay = intervals_ms[attempt.min(intervals_ms.len() - 1)];
+        attempt += 1;
+        sleep(Duration::from_millis(delay)).await;
     }
 }
 
@@ -130,7 +129,7 @@ fn build_user_agent_metadata(fp: &FingerprintConfig) -> Value {
     })
 }
 
-async fn send_flat_cmd(
+async fn feed_flat_cmd(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
@@ -148,9 +147,24 @@ async fn send_flat_cmd(
     if let Some(sid) = session_id {
         payload["sessionId"] = json!(sid);
     }
-    ws.send(Message::Text(payload.to_string().into()))
+    ws.feed(Message::Text(payload.to_string().into()))
         .await
-        .map_err(|e| VeilError::Launcher(format!("CDP send {method} failed: {e}")))
+        .map_err(|e| VeilError::Launcher(format!("CDP feed {method} failed: {e}")))
+}
+
+async fn send_flat_cmd(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: &mut u64,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<()> {
+    feed_flat_cmd(ws, id, session_id, method, params).await?;
+    ws.flush()
+        .await
+        .map_err(|e| VeilError::Launcher(format!("CDP flush {method} failed: {e}")))
 }
 
 async fn apply_emulation_overrides(
@@ -166,7 +180,7 @@ async fn apply_emulation_overrides(
     } else {
         fp.languages.join(",")
     };
-    send_flat_cmd(
+    feed_flat_cmd(
         ws,
         next_id,
         Some(session_id),
@@ -181,7 +195,7 @@ async fn apply_emulation_overrides(
     .await?;
 
     if !fp.timezone.trim().is_empty() {
-        send_flat_cmd(
+        feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
@@ -192,7 +206,7 @@ async fn apply_emulation_overrides(
     }
 
     if let Some(locale) = fp.languages.first() {
-        send_flat_cmd(
+        feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
@@ -203,7 +217,7 @@ async fn apply_emulation_overrides(
     }
 
     if let Some(geo) = &fp.geolocation {
-        send_flat_cmd(
+        feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
@@ -217,7 +231,7 @@ async fn apply_emulation_overrides(
         .await?;
     }
 
-    send_flat_cmd(
+    feed_flat_cmd(
         ws,
         next_id,
         Some(session_id),
@@ -242,9 +256,9 @@ async fn apply_to_page_or_frame(
     navigate_to: Option<&str>,
 ) -> Result<()> {
     // Enable Page domain + nested autoAttach (covers child iframes and Web Workers) without Runtime.enable.
-    send_flat_cmd(ws, next_id, Some(session_id), "Page.enable", json!({})).await?;
+    feed_flat_cmd(ws, next_id, Some(session_id), "Page.enable", json!({})).await?;
     if inject_js && !script.is_empty() {
-        send_flat_cmd(
+        feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
@@ -256,7 +270,7 @@ async fn apply_to_page_or_frame(
 
     apply_emulation_overrides(ws, next_id, session_id, fp).await?;
 
-    send_flat_cmd(
+    feed_flat_cmd(
         ws,
         next_id,
         Some(session_id),
@@ -270,7 +284,7 @@ async fn apply_to_page_or_frame(
     .await?;
 
     if resume_debugger {
-        send_flat_cmd(
+        feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
@@ -281,7 +295,7 @@ async fn apply_to_page_or_frame(
     }
 
     if let Some(url) = navigate_to.filter(|u| !u.trim().is_empty()) {
-        send_flat_cmd(
+        feed_flat_cmd(
             ws,
             next_id,
             Some(session_id),
@@ -290,6 +304,10 @@ async fn apply_to_page_or_frame(
         )
         .await?;
     }
+
+    ws.flush()
+        .await
+        .map_err(|e| VeilError::Launcher(format!("CDP flush failed: {e}")))?;
 
     Ok(())
 }
@@ -405,7 +423,7 @@ pub async fn spawn_cdp_stealth_guard(
                                         if let Err(err) = apply_emulation_overrides(&mut ws, &mut next_id, session_id, &fp).await {
                                             warn!("failed to apply emulation overrides to CDP {target_type}: {err}");
                                         }
-                                        let _ = send_flat_cmd(
+                                        let _ = feed_flat_cmd(
                                             &mut ws,
                                             &mut next_id,
                                             Some(session_id),
@@ -417,7 +435,7 @@ pub async fn spawn_cdp_stealth_guard(
                                             }),
                                         ).await;
                                         if !worker_script.is_empty() {
-                                            let _ = send_flat_cmd(
+                                            let _ = feed_flat_cmd(
                                                 &mut ws,
                                                 &mut next_id,
                                                 Some(session_id),
@@ -429,7 +447,7 @@ pub async fn spawn_cdp_stealth_guard(
                                             ).await;
                                         }
                                         if waiting {
-                                            let _ = send_flat_cmd(
+                                            let _ = feed_flat_cmd(
                                                 &mut ws,
                                                 &mut next_id,
                                                 Some(session_id),
@@ -437,6 +455,7 @@ pub async fn spawn_cdp_stealth_guard(
                                                 json!({}),
                                             ).await;
                                         }
+                                        let _ = ws.flush().await;
                                     } else if waiting {
                                         let _ = send_flat_cmd(
                                             &mut ws,

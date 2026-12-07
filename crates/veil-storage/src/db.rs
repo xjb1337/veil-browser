@@ -58,6 +58,10 @@ impl Storage {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS profiles (
@@ -118,6 +122,9 @@ impl Storage {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_profiles_updated_at ON profiles(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_profiles_group_name ON profiles(group_name);
             "#,
         )
         .map_err(Self::map_err)?;
@@ -222,7 +229,7 @@ impl Storage {
     pub fn list_profiles(&self) -> Result<Vec<Profile>> {
         let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, name, group_name, notes,
                        proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password_enc, proxy_sync_geo,
@@ -248,7 +255,7 @@ impl Storage {
     pub fn get_profile(&self, id: Uuid) -> Result<Profile> {
         let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, name, group_name, notes,
                        proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password_enc, proxy_sync_geo,
@@ -430,7 +437,7 @@ impl Storage {
     pub fn list_kernels(&self) -> Result<Vec<KernelEntry>> {
         let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, name, executable_path, version, kind, is_default, created_at
                 FROM kernels
@@ -661,7 +668,7 @@ impl Storage {
     pub fn list_custom_templates(&self) -> Result<Vec<ProfileTemplate>> {
         let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, name, description, group_name, os, timezone, languages_json,
                        webrtc_mode, canvas_mode, audio_mode, client_rects_mode,
@@ -687,7 +694,7 @@ impl Storage {
     pub fn get_custom_template(&self, id: &str) -> Result<ProfileTemplate> {
         let conn = self.conn.lock().map_err(|e| VeilError::Storage(e.to_string()))?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, name, description, group_name, os, timezone, languages_json,
                        webrtc_mode, canvas_mode, audio_mode, client_rects_mode,

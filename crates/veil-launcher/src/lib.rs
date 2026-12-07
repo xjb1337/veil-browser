@@ -6,4 +6,4 @@ pub mod manager;
 
 pub use downloader::{DownloadState, KernelDownloadStatus};
 pub use kernel::{discover_system_kernels, infer_kernel_kind, probe_binary_version};
-pub use manager::ProfileManager;
+pub use manager::{BatchStartResult, ManagerEvent, ProfileManager};

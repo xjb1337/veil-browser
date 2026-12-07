@@ -17,14 +17,54 @@ pub fn infer_kernel_kind(path: &Path) -> KernelKind {
     }
 }
 
+/// Fast filesystem-only Chrome/Edge version detection from sibling `.manifest` files or versioned subdirectories.
+fn parse_four_part_version(raw: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut parts = raw.split('.');
+    let a = parts.next()?.parse::<u32>().ok()?;
+    let b = parts.next()?.parse::<u32>().ok()?;
+    let c = parts.next()?.parse::<u32>().ok()?;
+    let d = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || a == 0 {
+        return None;
+    }
+    Some((a, b, c, d))
+}
+
+fn probe_version_from_sibling_entries(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let entries = std::fs::read_dir(parent).ok()?;
+    let mut best: Option<((u32, u32, u32, u32), String)> = None;
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        let candidate = name.strip_suffix(".manifest").unwrap_or(&name);
+        if let Some(parsed) = parse_four_part_version(candidate) {
+            let replace = best.as_ref().map(|(cur, _)| parsed > *cur).unwrap_or(true);
+            if replace {
+                best = Some((parsed, candidate.to_string()));
+            }
+        }
+    }
+
+    best.map(|(_, s)| s)
+}
+
 /// Probe Chromium/Chrome executable version string (best-effort).
 pub fn probe_binary_version(path: &Path) -> String {
+    if let Some(ver) = probe_version_from_sibling_entries(path) {
+        return ver;
+    }
+
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         let escaped = path.to_string_lossy().replace('\'', "''");
         let cmd = format!("(Get-Item -LiteralPath '{escaped}').VersionInfo.ProductVersion");
         if let Ok(output) = Command::new("powershell")
             .args(["-NoProfile", "-Command", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             if output.status.success() {
@@ -166,4 +206,28 @@ pub fn discover_system_kernels() -> Vec<KernelEntry> {
     }
 
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_highest_sibling_version_without_subprocess() {
+        let dir = std::env::temp_dir().join(format!("veil-kernel-ver-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("134.0.6998.89.manifest"), b"").unwrap();
+        std::fs::create_dir_all(dir.join("158.0.8127.108")).unwrap();
+        std::fs::create_dir_all(dir.join("not-a-version")).unwrap();
+
+        let exe = dir.join("chrome.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        assert_eq!(
+            probe_version_from_sibling_entries(&exe).as_deref(),
+            Some("158.0.8127.108")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

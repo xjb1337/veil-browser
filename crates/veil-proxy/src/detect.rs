@@ -186,7 +186,7 @@ async fn scan_common_local_ports() -> Vec<DetectedProxy> {
     for &(port, protocol, hint) in COMMON_PROXY_PORTS {
         tasks.push(tokio::spawn(async move {
             let addr = format!("127.0.0.1:{port}");
-            let ok = timeout(Duration::from_millis(150), TcpStream::connect(&addr))
+            let ok = timeout(Duration::from_millis(60), TcpStream::connect(&addr))
                 .await
                 .map(|r| r.is_ok())
                 .unwrap_or(false);
