@@ -213,3 +213,25 @@ export interface KernelDownloadStatus {
   message: string;
   kernel_id: string | null;
 }
+
+export type BusyAction = "starting" | "stopping" | "deleting" | "cloning";
+
+export interface BootstrapPayload {
+  profiles: ProfileWithStatus[];
+  templates: ProfileTemplate[];
+  kernels: KernelEntry[];
+  api_info: ApiInfo;
+}
+
+export interface BatchStartResult {
+  profile_id: string;
+  status: RuntimeProfileStatus | null;
+  error: string | null;
+}
+
+export type ManagerEvent =
+  | { type: "profile_started"; status: RuntimeProfileStatus }
+  | { type: "profile_stopped"; profile_id: string }
+  | { type: "profiles_changed" }
+  | { type: "templates_changed" }
+  | { type: "kernels_changed" };

@@ -162,7 +162,7 @@ export function KernelView({
 
           <div className="h-1.5 w-full rounded-full overflow-hidden bg-[#18191a]">
             <div
-              className="h-full transition-all duration-200"
+              className="h-full transition-[width,background-color] duration-200"
               style={{
                 width: `${Math.max(4, dlStatus.percent)}%`,
                 backgroundColor:

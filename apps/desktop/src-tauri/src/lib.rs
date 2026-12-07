@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{Manager, RunEvent, State};
+use tauri::{Emitter, Manager, RunEvent, State};
 use uuid::Uuid;
 use veil_api::spawn_api_server;
 use veil_core::{
@@ -11,7 +11,7 @@ use veil_core::{
     ProfileWithStatus, ProxyConfig, RuntimeProfileStatus, StartProfileOptions,
     UpdateProfileRequest, UpdateTemplateRequest,
 };
-use veil_launcher::{KernelDownloadStatus, ProfileManager};
+use veil_launcher::{BatchStartResult, KernelDownloadStatus, ProfileManager};
 use veil_storage::{default_data_dir, Storage};
 
 pub struct AppContext {
@@ -33,6 +33,14 @@ pub struct GeneratedFingerprintResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct BootstrapPayload {
+    pub profiles: Vec<ProfileWithStatus>,
+    pub templates: Vec<ProfileTemplate>,
+    pub kernels: Vec<KernelEntry>,
+    pub api_info: ApiInfo,
+}
+
 fn map_err<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
 }
@@ -44,6 +52,46 @@ async fn get_api_info(ctx: State<'_, AppContext>) -> Result<ApiInfo, String> {
         data_dir: ctx.data_dir.clone(),
         running_count: ctx.manager.running_count().await,
     })
+}
+
+#[tauri::command]
+async fn bootstrap_state(ctx: State<'_, AppContext>) -> Result<BootstrapPayload, String> {
+    let profiles = ctx.manager.list_profiles().await.map_err(map_err)?;
+    let templates = ctx.manager.list_templates().map_err(map_err)?;
+    let kernels = ctx.manager.list_kernels().map_err(map_err)?;
+    let running_count = ctx.manager.running_count().await;
+    Ok(BootstrapPayload {
+        profiles,
+        templates,
+        kernels,
+        api_info: ApiInfo {
+            api_url: format!("http://{}", ctx.api_addr),
+            data_dir: ctx.data_dir.clone(),
+            running_count,
+        },
+    })
+}
+
+#[tauri::command]
+async fn batch_start_profiles(
+    ctx: State<'_, AppContext>,
+    ids: Vec<Uuid>,
+    options: Option<StartProfileOptions>,
+) -> Result<Vec<BatchStartResult>, String> {
+    Ok(ctx
+        .manager
+        .batch_start_profiles(ids, options.unwrap_or_default())
+        .await)
+}
+
+#[tauri::command]
+async fn batch_stop_profiles(ctx: State<'_, AppContext>, ids: Vec<Uuid>) -> Result<usize, String> {
+    Ok(ctx.manager.batch_stop_profiles(ids).await)
+}
+
+#[tauri::command]
+async fn stop_all_profiles(ctx: State<'_, AppContext>) -> Result<usize, String> {
+    Ok(ctx.manager.shutdown_all().await)
 }
 
 #[tauri::command]
@@ -226,7 +274,6 @@ pub fn run() {
     let data_dir = default_data_dir();
     let storage = Storage::open(&data_dir).expect("failed to initialize Veil storage");
     let manager = Arc::new(ProfileManager::new(storage));
-    let _ = manager.ensure_kernels_discovered();
 
     let rt = tokio::runtime::Runtime::new().expect("failed to start Tokio runtime");
     let preferred = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47890);
@@ -248,10 +295,44 @@ pub fn run() {
         data_dir: data_dir.display().to_string(),
     };
 
+    let rt_handle = rt.handle().clone();
+    let manager_for_setup = manager.clone();
+
     let app = tauri::Builder::default()
         .manage(ctx)
+        .setup(move |app| {
+            let app_handle = app.handle().clone();
+            let mut rx = manager_for_setup.subscribe_events();
+            let mgr_kernels = manager_for_setup.clone();
+            let rt_kernels = rt_handle.clone();
+
+            rt_handle.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_handle.emit("veil://event", &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            rt_kernels.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = mgr_kernels.ensure_kernels_discovered();
+                })
+                .await;
+            });
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_api_info,
+            bootstrap_state,
+            batch_start_profiles,
+            batch_stop_profiles,
+            stop_all_profiles,
             list_profiles,
             create_profile,
             update_profile,

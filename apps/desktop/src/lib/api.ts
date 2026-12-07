@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AddKernelRequest,
   ApiInfo,
+  BatchStartResult,
+  BootstrapPayload,
   CreateProfileRequest,
   CreateTemplateRequest,
   DetectedProxy,
@@ -9,6 +12,7 @@ import type {
   GeoProbeResult,
   KernelDownloadStatus,
   KernelEntry,
+  ManagerEvent,
   OsType,
   Profile,
   ProfileTemplate,
@@ -21,8 +25,12 @@ import type {
 
 const API_BASE = "http://127.0.0.1:47890/api/v1";
 
-function isTauri(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function isTauri(): boolean {
+  return isTauriRuntime();
 }
 
 async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -45,6 +53,70 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  async bootstrapState(): Promise<BootstrapPayload> {
+    if (isTauri()) return invoke<BootstrapPayload>("bootstrap_state");
+    const [profiles, templates, kernels, api_info] = await Promise.all([
+      api.listProfiles(),
+      api.listTemplates(),
+      api.listKernels(),
+      api.getApiInfo(),
+    ]);
+    return { profiles, templates, kernels, api_info };
+  },
+
+  async subscribeEvents(onEvent: (ev: ManagerEvent) => void): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<ManagerEvent>("veil://event", (event) => {
+      onEvent(event.payload);
+    });
+  },
+
+  async batchStartProfiles(
+    ids: string[],
+    options?: { enable_cdp?: boolean; start_url?: string; headless?: boolean }
+  ): Promise<BatchStartResult[]> {
+    if (isTauri()) {
+      return invoke<BatchStartResult[]>("batch_start_profiles", { ids, options });
+    }
+    const results: BatchStartResult[] = new Array(ids.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < ids.length) {
+        const idx = cursor++;
+        const id = ids[idx];
+        try {
+          const status = await api.startProfile(id, options);
+          results[idx] = { profile_id: id, status, error: null };
+        } catch (err) {
+          results[idx] = {
+            profile_id: id,
+            status: null,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(4, ids.length) }, () => worker())
+    );
+    return results;
+  },
+
+  async batchStopProfiles(ids: string[]): Promise<number> {
+    if (isTauri()) return invoke<number>("batch_stop_profiles", { ids });
+    await Promise.all(ids.map((id) => api.stopProfile(id)));
+    return ids.length;
+  },
+
+  async stopAllProfiles(): Promise<number> {
+    if (isTauri()) return invoke<number>("stop_all_profiles");
+    const list = await api.listProfiles();
+    const runningIds = list.filter((p) => p.runtime.running).map((p) => p.id);
+    if (runningIds.length === 0) return 0;
+    await Promise.all(runningIds.map((id) => api.stopProfile(id)));
+    return runningIds.length;
+  },
+
   async getApiInfo(): Promise<ApiInfo> {
     if (isTauri()) return invoke<ApiInfo>("get_api_info");
     const health = await httpJson<{ running_count: number }>("/health");

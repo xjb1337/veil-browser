@@ -9,4 +9,15 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
   },
+  build: {
+    target: "esnext",
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "vendor-react": ["react", "react-dom"],
+          "vendor-icons": ["lucide-react"],
+        },
+      },
+    },
+  },
 });

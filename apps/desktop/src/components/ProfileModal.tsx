@@ -2,6 +2,7 @@ import {
   Dices,
   FileUp,
   Loader2,
+  Play,
   Radar,
   ScanSearch,
   SlidersHorizontal,
@@ -36,6 +37,7 @@ interface ProfileModalProps {
   kernels: KernelEntry[];
   onClose: () => void;
   onSaveCreate: (req: CreateProfileRequest) => Promise<void>;
+  onSaveCreateAndStart?: (req: CreateProfileRequest) => Promise<void>;
   onSaveUpdate: (id: string, patch: UpdateProfileRequest) => Promise<void>;
 }
 
@@ -58,6 +60,7 @@ export function ProfileModal({
   kernels,
   onClose,
   onSaveCreate,
+  onSaveCreateAndStart,
   onSaveUpdate,
 }: ProfileModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -66,6 +69,7 @@ export function ProfileModal({
   const [selectedTemplateId, setSelectedTemplateId] = useState("");
   const [name, setName] = useState("");
   const [groupName, setGroupName] = useState("Default");
+  const [notes, setNotes] = useState("");
   const [startUrl, setStartUrl] = useState("");
   const [kernelId, setKernelId] = useState<string>("");
   const [proxy, setProxy] = useState<ProxyConfig>(DEFAULT_PROXY);
@@ -86,6 +90,7 @@ export function ProfileModal({
   const applyTemplateValues = (tpl: ProfileTemplate) => {
     setSelectedTemplateId(tpl.id);
     setGroupName(tpl.group_name);
+    setNotes(tpl.description ?? "");
     setStartUrl(tpl.start_url ?? "");
     setKernelId(tpl.kernel_id ?? "");
     setProxy({ ...tpl.proxy });
@@ -123,6 +128,7 @@ export function ProfileModal({
         setSelectedTemplateId("");
         setName(editing.name);
         setGroupName(editing.group_name);
+        setNotes(editing.notes ?? "");
         setStartUrl(editing.start_url ?? "");
         setKernelId(editing.kernel_id ?? "");
         setProxy({ ...editing.proxy });
@@ -138,6 +144,7 @@ export function ProfileModal({
         setSelectedTemplateId("");
         setName("");
         setGroupName("Default");
+        setNotes("");
         setStartUrl("");
         setKernelId("");
         setProxy({ ...DEFAULT_PROXY });
@@ -291,8 +298,7 @@ export function ProfileModal({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitProfile = async (andStart: boolean) => {
     if (!fp) return;
     if (!name.trim()) {
       setErrMsg("请输入环境名称");
@@ -311,16 +317,17 @@ export function ProfileModal({
         await onSaveUpdate(editing.id, {
           name: name.trim(),
           group_name: groupName.trim() || "Default",
+          notes: notes.trim(),
           proxy,
           fingerprint: fp,
           kernel_id: kernelId || null,
           start_url: cleanedUrl,
         });
       } else {
-        await onSaveCreate({
+        const req: CreateProfileRequest = {
           name: name.trim(),
           group_name: groupName.trim() || "Default",
-          notes: "",
+          notes: notes.trim(),
           proxy,
           fingerprint: fp,
           os: fp.os,
@@ -328,7 +335,12 @@ export function ProfileModal({
           kernel_id: kernelId || null,
           extensions: [],
           start_url: cleanedUrl,
-        });
+        };
+        if (andStart && onSaveCreateAndStart) {
+          await onSaveCreateAndStart(req);
+        } else {
+          await onSaveCreate(req);
+        }
       }
       onClose();
     } catch (err) {
@@ -336,6 +348,11 @@ export function ProfileModal({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitProfile(false);
   };
 
   const activeProxySummary =
@@ -350,7 +367,16 @@ export function ProfileModal({
       aria-labelledby="profile-modal-title"
       onClose={handleDialogClose}
     >
-      <form onSubmit={handleSubmit} className="flex flex-col max-h-[calc(100dvh-32px)]">
+      <form
+        onSubmit={handleSubmit}
+        onKeyDown={(e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !saving && fp) {
+            e.preventDefault();
+            void submitProfile(false);
+          }
+        }}
+        className="flex flex-col max-h-[calc(100dvh-32px)]"
+      >
         <div
           className="flex items-center justify-between px-5 py-4 border-b"
           style={{ borderColor: "var(--hairline)" }}
@@ -451,6 +477,17 @@ export function ProfileModal({
               <span>起始页 URL</span>
               <StartUrlCombobox value={startUrl} onChange={setStartUrl} />
             </div>
+
+            <label className="sm:col-span-2 flex flex-col gap-1.5 text-[12px] text-[#8a8f98]">
+              <span>备注</span>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="可选，例如账号用途、地区说明..."
+                className="veil-input"
+              />
+            </label>
           </div>
 
           {/* 代理配置：直连 / 检测本机代理 / 导入配置 / 手动配置 */}
@@ -881,19 +918,35 @@ export function ProfileModal({
         </div>
 
         <div
-          className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t"
+          className="flex items-center justify-between gap-2.5 px-5 py-3.5 border-t"
           style={{ borderColor: "var(--hairline)" }}
         >
-          <button
-            type="button"
-            onClick={() => dialogRef.current?.close()}
-            className="veil-btn-secondary"
-          >
-            取消
-          </button>
-          <button type="submit" disabled={saving || !fp} className="veil-btn-primary">
-            {saving ? "保存中..." : editing ? "保存更改" : "创建环境"}
-          </button>
+          <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-[#62666d]">
+            <kbd className="veil-kbd">Ctrl Enter</kbd> 快速保存
+          </span>
+          <div className="flex items-center gap-2.5 ml-auto">
+            <button
+              type="button"
+              onClick={() => dialogRef.current?.close()}
+              className="veil-btn-secondary"
+            >
+              取消
+            </button>
+            {!editing && onSaveCreateAndStart && (
+              <button
+                type="button"
+                disabled={saving || !fp}
+                onClick={() => void submitProfile(true)}
+                className="veil-btn-secondary inline-flex items-center gap-1.5"
+              >
+                <Play className="w-3.5 h-3.5 fill-current text-[#828fff]" />
+                <span>创建并启动</span>
+              </button>
+            )}
+            <button type="submit" disabled={saving || !fp} className="veil-btn-primary">
+              {saving ? "保存中..." : editing ? "保存更改" : "创建环境"}
+            </button>
+          </div>
         </div>
       </form>
     </dialog>

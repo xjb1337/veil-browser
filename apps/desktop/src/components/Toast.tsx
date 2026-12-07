@@ -1,4 +1,4 @@
-import { CheckCircle2, Info, XCircle } from "lucide-react";
+import { CheckCircle2, Info, X, XCircle } from "lucide-react";
 
 export interface ToastItem {
   id: number;
@@ -36,16 +36,25 @@ export function ToastContainer({ items, onDismiss }: ToastContainerProps) {
         return (
           <div
             key={item.id}
-            onClick={() => onDismiss(item.id)}
-            className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg border shadow-xl text-[12px] cursor-pointer"
+            className="veil-panel pointer-events-auto flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-lg border shadow-2xl text-[12px]"
             style={{
               backgroundColor: "var(--surface-3)",
               borderColor: "var(--hairline-strong)",
               color: "var(--ink)",
             }}
           >
-            <Icon className="w-4 h-4 shrink-0" style={{ color: iconColor }} />
-            <span className="leading-snug">{item.message}</span>
+            <span className="flex items-center gap-2 min-w-0">
+              <Icon className="w-4 h-4 shrink-0" style={{ color: iconColor }} />
+              <span className="leading-snug truncate">{item.message}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => onDismiss(item.id)}
+              className="p-0.5 rounded text-[#62666d] hover:text-[#f7f8f8] cursor-pointer shrink-0"
+              aria-label="关闭提示"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         );
       })}
