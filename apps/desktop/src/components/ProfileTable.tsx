@@ -18,7 +18,15 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { api } from "../lib/api";
 import type {
   BusyAction,
@@ -70,14 +78,62 @@ function formatUptime(startedAt: string | null, nowMs: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+const VIRTUALIZE_THRESHOLD = 40;
+const VIRTUALIZE_OVERSCAN = 8;
+
+let clockNowMs = Date.now();
+const clockListeners = new Set<() => void>();
+let clockTimer: ReturnType<typeof setInterval> | null = null;
+
+function subscribeClock(listener: () => void): () => void {
+  clockListeners.add(listener);
+  if (clockTimer === null) {
+    clockNowMs = Date.now();
+    clockTimer = setInterval(() => {
+      clockNowMs = Date.now();
+      for (const fn of clockListeners) {
+        fn();
+      }
+    }, 1000);
+  }
+  return () => {
+    clockListeners.delete(listener);
+    if (clockListeners.size === 0 && clockTimer !== null) {
+      clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  };
+}
+
+function getClockSnapshot(): number {
+  return clockNowMs;
+}
+
+const UptimeCell = memo(function UptimeCell({
+  startedAt,
+}: {
+  startedAt: string | null;
+}) {
+  const nowMs = useSyncExternalStore(
+    subscribeClock,
+    getClockSnapshot,
+    getClockSnapshot
+  );
+  const text = formatUptime(startedAt, nowMs);
+  if (!text) return null;
+  return (
+    <span className="font-mono-code text-[11px] text-[#8a8f98] tabular-nums">
+      {text}
+    </span>
+  );
+});
+
 interface ProfileRowProps {
   item: ProfileWithStatus;
-  index: number;
   selected: boolean;
   focused: boolean;
   busyAction?: BusyAction;
   copied: boolean;
-  uptimeText: string;
   probeState?: ProbeEntry;
   onToggleSelect: (id: string, shiftKey: boolean) => void;
   onFocusRow: (id: string) => void;
@@ -93,12 +149,10 @@ interface ProfileRowProps {
 
 const ProfileRow = memo(function ProfileRow({
   item,
-  index,
   selected,
   focused,
   busyAction,
   copied,
-  uptimeText,
   probeState,
   onToggleSelect,
   onFocusRow,
@@ -118,12 +172,7 @@ const ProfileRow = memo(function ProfileRow({
       ? "直连 (Direct)"
       : `${item.proxy.protocol.toUpperCase()} ${item.proxy.host}:${item.proxy.port}`;
 
-  const rowClasses = [
-    selected || focused ? "veil-row-selected" : "",
-    index >= 16 ? "veil-row-deferred" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const rowClasses = selected || focused ? "veil-row-selected" : "";
 
   const latencyColor =
     probeState?.state === "ok"
@@ -263,10 +312,8 @@ const ProfileRow = memo(function ProfileRow({
             <span className="text-[12px] text-[#27a644] font-medium tabular-nums">
               PID {item.runtime.pid ?? "-"}
             </span>
-            {uptimeText && (
-              <span className="font-mono-code text-[11px] text-[#8a8f98]">
-                {uptimeText}
-              </span>
+            {item.runtime.started_at && (
+              <UptimeCell startedAt={item.runtime.started_at} />
             )}
             {item.runtime.ws_endpoint && (
               <button
@@ -382,7 +429,7 @@ const ProfileRow = memo(function ProfileRow({
   );
 });
 
-export function ProfileTable({
+export const ProfileTable = memo(function ProfileTable({
   loading,
   profiles,
   templates,
@@ -412,9 +459,12 @@ export function ProfileTable({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [probeStates, setProbeStates] = useState<Record<string, ProbeEntry>>({});
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportSize, setViewportSize] = useState({ height: 600, width: 1000 });
   const lastClickedIdRef = useRef<string | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+  const scrollRafRef = useRef<number | null>(null);
 
   const groups = useMemo(() => {
     const set = new Set(profiles.map((p) => p.group_name));
@@ -426,13 +476,51 @@ export function ProfileTable({
     [profiles]
   );
 
-  // Single lightweight 1s tick ONLY while >= 1 profile is running
+  const showTable = !loading && profiles.length > 0;
+
   useEffect(() => {
-    if (runningCount === 0) return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [runningCount]);
+    const el = tableScrollRef.current;
+    if (!showTable || !el) return;
+
+    const updateSize = () => {
+      setViewportSize((prev) =>
+        prev.height === el.clientHeight && prev.width === el.clientWidth
+          ? prev
+          : { height: el.clientHeight, width: el.clientWidth }
+      );
+    };
+    updateSize();
+
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+    };
+  }, [showTable]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setScrollTop(0);
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0;
+    }
+  }, [search, groupFilter, statusFilter, sortKey, sortDir]);
+
+  const handleTableScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const top = tableScrollRef.current?.scrollTop ?? 0;
+      setScrollTop(top);
+    });
+  }, []);
 
   // Prune stale IDs after delete
   useEffect(() => {
@@ -520,31 +608,51 @@ export function ProfileTable({
     }
   };
 
-  const handleToggleSelect = useCallback(
-    (id: string, shiftKey: boolean) => {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        if (shiftKey && lastClickedIdRef.current) {
-          const idxA = filtered.findIndex((p) => p.id === lastClickedIdRef.current);
-          const idxB = filtered.findIndex((p) => p.id === id);
-          if (idxA !== -1 && idxB !== -1) {
-            const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
-            const shouldCheck = !prev.has(id);
-            for (let i = lo; i <= hi; i++) {
-              if (shouldCheck) next.add(filtered[i].id);
-              else next.delete(filtered[i].id);
-            }
-            return next;
+  const filteredRef = useRef(filtered);
+  filteredRef.current = filtered;
+
+  const isVirtualized = filtered.length > VIRTUALIZE_THRESHOLD;
+  const rowHeight = viewportSize.width < 720 ? 220 : 61;
+  const startIndex = isVirtualized
+    ? Math.max(0, Math.floor(scrollTop / rowHeight) - VIRTUALIZE_OVERSCAN)
+    : 0;
+  const visibleCount = isVirtualized
+    ? Math.ceil(viewportSize.height / rowHeight) + VIRTUALIZE_OVERSCAN * 2
+    : filtered.length;
+  const endIndex = isVirtualized
+    ? Math.min(filtered.length, startIndex + visibleCount)
+    : filtered.length;
+  const visibleRows = isVirtualized
+    ? filtered.slice(startIndex, endIndex)
+    : filtered;
+  const topSpacerHeight = isVirtualized ? startIndex * rowHeight : 0;
+  const bottomSpacerHeight = isVirtualized
+    ? Math.max(0, (filtered.length - endIndex) * rowHeight)
+    : 0;
+
+  const handleToggleSelect = useCallback((id: string, shiftKey: boolean) => {
+    const currentFiltered = filteredRef.current;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastClickedIdRef.current) {
+        const idxA = currentFiltered.findIndex((p) => p.id === lastClickedIdRef.current);
+        const idxB = currentFiltered.findIndex((p) => p.id === id);
+        if (idxA !== -1 && idxB !== -1) {
+          const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+          const shouldCheck = !prev.has(id);
+          for (let i = lo; i <= hi; i++) {
+            if (shouldCheck) next.add(currentFiltered[i].id);
+            else next.delete(currentFiltered[i].id);
           }
+          return next;
         }
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
-        return next;
-      });
-      lastClickedIdRef.current = id;
-    },
-    [filtered]
-  );
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    lastClickedIdRef.current = id;
+  }, []);
 
   const handleCopyWs = useCallback(
     (id: string, ws: string) => {
@@ -591,13 +699,41 @@ export function ProfileTable({
     if (e.key === "ArrowDown") {
       e.preventDefault();
       const idx = filtered.findIndex((p) => p.id === focusedId);
-      const next = filtered[(idx + 1) % filtered.length];
+      const nextIdx = (idx + 1) % filtered.length;
+      const next = filtered[nextIdx];
       setFocusedId(next.id);
+      if (isVirtualized && tableScrollRef.current) {
+        const container = tableScrollRef.current;
+        const rowTop = nextIdx * rowHeight;
+        const rowBottom = rowTop + rowHeight;
+        const headerHeight = 40;
+        if (rowTop < container.scrollTop) {
+          container.scrollTo({ top: rowTop });
+        } else if (rowBottom > container.scrollTop + container.clientHeight - headerHeight) {
+          container.scrollTo({
+            top: Math.max(0, rowBottom - container.clientHeight + headerHeight),
+          });
+        }
+      }
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       const idx = filtered.findIndex((p) => p.id === focusedId);
-      const next = filtered[(idx <= 0 ? filtered.length : idx) - 1];
+      const nextIdx = (idx <= 0 ? filtered.length : idx) - 1;
+      const next = filtered[nextIdx];
       setFocusedId(next.id);
+      if (isVirtualized && tableScrollRef.current) {
+        const container = tableScrollRef.current;
+        const rowTop = nextIdx * rowHeight;
+        const rowBottom = rowTop + rowHeight;
+        const headerHeight = 40;
+        if (rowTop < container.scrollTop) {
+          container.scrollTo({ top: rowTop });
+        } else if (rowBottom > container.scrollTop + container.clientHeight - headerHeight) {
+          container.scrollTo({
+            top: Math.max(0, rowBottom - container.clientHeight + headerHeight),
+          });
+        }
+      }
     } else if (e.key === "Enter" && focusedId) {
       const target = filtered.find((p) => p.id === focusedId);
       if (target && !busyActions[target.id]) {
@@ -617,23 +753,29 @@ export function ProfileTable({
     }
   };
 
-  const selectedArray = useMemo(() => Array.from(selectedIds), [selectedIds]);
-  const selectedStoppedIds = useMemo(
-    () =>
-      selectedArray.filter((id) => {
-        const p = profiles.find((x) => x.id === id);
-        return p && !p.runtime.running;
-      }),
-    [selectedArray, profiles]
-  );
-  const selectedRunningIds = useMemo(
-    () =>
-      selectedArray.filter((id) => {
-        const p = profiles.find((x) => x.id === id);
-        return p && p.runtime.running;
-      }),
-    [selectedArray, profiles]
-  );
+  const { selectedAllIds, selectedStoppedIds, selectedRunningIds } = useMemo(() => {
+    if (selectedIds.size === 0) {
+      return {
+        selectedAllIds: [] as string[],
+        selectedStoppedIds: [] as string[],
+        selectedRunningIds: [] as string[],
+      };
+    }
+    const all: string[] = [];
+    const stopped: string[] = [];
+    const running: string[] = [];
+    for (const p of profiles) {
+      if (!selectedIds.has(p.id)) continue;
+      all.push(p.id);
+      if (p.runtime.running) running.push(p.id);
+      else stopped.push(p.id);
+    }
+    return {
+      selectedAllIds: all,
+      selectedStoppedIds: stopped,
+      selectedRunningIds: running,
+    };
+  }, [selectedIds, profiles]);
 
   const featuredTemplates = useMemo(() => templates.slice(0, 4), [templates]);
 
@@ -857,6 +999,8 @@ export function ProfileTable({
         </div>
       ) : (
         <div
+          ref={tableScrollRef}
+          onScroll={handleTableScroll}
           tabIndex={0}
           role="region"
           aria-labelledby="profiles-table-caption"
@@ -971,33 +1115,39 @@ export function ProfileTable({
                   </td>
                 </tr>
               ) : (
-                filtered.map((item, idx) => (
-                  <ProfileRow
-                    key={item.id}
-                    item={item}
-                    index={idx}
-                    selected={selectedIds.has(item.id)}
-                    focused={focusedId === item.id}
-                    busyAction={busyActions[item.id]}
-                    copied={copiedId === item.id}
-                    uptimeText={
-                      item.runtime.running
-                        ? formatUptime(item.runtime.started_at, nowMs)
-                        : ""
-                    }
-                    probeState={probeStates[item.id]}
-                    onToggleSelect={handleToggleSelect}
-                    onFocusRow={setFocusedId}
-                    onStartClick={onStartClick}
-                    onStopClick={onStopClick}
-                    onEditClick={onEditClick}
-                    onCloneClick={onCloneClick}
-                    onSaveAsTemplateClick={onSaveAsTemplateClick}
-                    onDeleteOne={handleDeleteOne}
-                    onCopyWs={handleCopyWs}
-                    onProbeRow={handleProbeRow}
-                  />
-                ))
+                <>
+                  {topSpacerHeight > 0 && (
+                    <tr aria-hidden="true" className="veil-virtual-spacer">
+                      <td colSpan={7} style={{ height: topSpacerHeight }} />
+                    </tr>
+                  )}
+                  {visibleRows.map((item) => (
+                    <ProfileRow
+                      key={item.id}
+                      item={item}
+                      selected={selectedIds.has(item.id)}
+                      focused={focusedId === item.id}
+                      busyAction={busyActions[item.id]}
+                      copied={copiedId === item.id}
+                      probeState={probeStates[item.id]}
+                      onToggleSelect={handleToggleSelect}
+                      onFocusRow={setFocusedId}
+                      onStartClick={onStartClick}
+                      onStopClick={onStopClick}
+                      onEditClick={onEditClick}
+                      onCloneClick={onCloneClick}
+                      onSaveAsTemplateClick={onSaveAsTemplateClick}
+                      onDeleteOne={handleDeleteOne}
+                      onCopyWs={handleCopyWs}
+                      onProbeRow={handleProbeRow}
+                    />
+                  ))}
+                  {bottomSpacerHeight > 0 && (
+                    <tr aria-hidden="true" className="veil-virtual-spacer">
+                      <td colSpan={7} style={{ height: bottomSpacerHeight }} />
+                    </tr>
+                  )}
+                </>
               )}
             </tbody>
           </table>
@@ -1048,7 +1198,7 @@ export function ProfileTable({
           <button
             type="button"
             onClick={() => {
-              onDeleteRequest(selectedArray, `选中的 ${selectedArray.length} 个环境`);
+              onDeleteRequest(selectedAllIds, `选中的 ${selectedAllIds.length} 个环境`);
               setSelectedIds(new Set());
             }}
             className="veil-btn-secondary py-1 px-2.5 text-[12px] text-[#e5484d] inline-flex items-center gap-1"
@@ -1070,4 +1220,4 @@ export function ProfileTable({
       )}
     </section>
   );
-}
+});

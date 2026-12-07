@@ -11,7 +11,7 @@ import {
   Square,
   Zap,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ProfileTemplate, ProfileWithStatus } from "../types";
 import type { NavTab } from "./Sidebar";
 
@@ -45,7 +45,7 @@ interface PaletteItem {
   run: () => void;
 }
 
-export function CommandPalette({
+export const CommandPalette = memo(function CommandPalette({
   open,
   profiles,
   templates,
@@ -462,4 +462,4 @@ export function CommandPalette({
       </div>
     </dialog>
   );
-}
+});

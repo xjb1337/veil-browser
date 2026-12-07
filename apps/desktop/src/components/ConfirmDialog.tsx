@@ -2,7 +2,7 @@ import {
   AlertTriangle,
   X,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -14,7 +14,7 @@ interface ConfirmDialogProps {
   onConfirm: () => void;
 }
 
-export function ConfirmDialog({
+export const ConfirmDialog = memo(function ConfirmDialog({
   open,
   title,
   description,
@@ -133,4 +133,4 @@ export function ConfirmDialog({
       </div>
     </dialog>
   );
-}
+});

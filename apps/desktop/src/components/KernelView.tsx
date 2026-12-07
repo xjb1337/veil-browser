@@ -1,5 +1,5 @@
 import { Download, Loader2, Plus, RefreshCw, Star, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import type {
   AddKernelRequest,
@@ -21,7 +21,7 @@ function formatMb(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1);
 }
 
-export function KernelView({
+export const KernelView = memo(function KernelView({
   kernels,
   onRescan,
   onAddKernel,
@@ -325,4 +325,4 @@ export function KernelView({
       </div>
     </section>
   );
-}
+});

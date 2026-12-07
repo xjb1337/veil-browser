@@ -193,14 +193,14 @@
     }
   }
 
-  /* Below-the-fold table row deferral */
-  .veil-row-deferred {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 56px;
+  .veil-table tbody tr.veil-virtual-spacer,
+  .veil-table tbody tr.veil-virtual-spacer:hover {
+    background-color: transparent;
   }
 
-  .veil-table tbody tr {
-    transition: background-color 110ms ease;
+  .veil-table tbody tr.veil-virtual-spacer td {
+    padding: 0;
+    border-bottom: none;
   }
 
   .veil-table tbody tr.veil-row-selected {

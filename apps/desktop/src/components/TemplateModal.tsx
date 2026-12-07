@@ -1,5 +1,5 @@
 import { ScanSearch, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type {
   CreateTemplateRequest,
@@ -35,7 +35,7 @@ const DEFAULT_PROXY: ProxyConfig = {
   sync_geo: false,
 };
 
-export function TemplateModal({
+export const TemplateModal = memo(function TemplateModal({
   open,
   editing,
   prefill,
@@ -480,4 +480,4 @@ export function TemplateModal({
       </form>
     </dialog>
   );
-}
+});

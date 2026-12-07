@@ -1,4 +1,13 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { KernelView } from "./components/KernelView";
 import { ProfileTable } from "./components/ProfileTable";
 import { Sidebar, type NavTab } from "./components/Sidebar";
@@ -55,6 +64,57 @@ function toProfileWithStatus(
   };
 }
 
+function isSameProfile(a: ProfileWithStatus, b: Profile): boolean {
+  return (
+    a.id === b.id &&
+    a.sync_version === b.sync_version &&
+    a.updated_at === b.updated_at
+  );
+}
+
+function isSameRuntime(a: RuntimeProfileStatus, b: RuntimeProfileStatus): boolean {
+  return (
+    a.profile_id === b.profile_id &&
+    a.running === b.running &&
+    a.pid === b.pid &&
+    a.local_proxy_port === b.local_proxy_port &&
+    a.cdp_port === b.cdp_port &&
+    a.ws_endpoint === b.ws_endpoint &&
+    a.started_at === b.started_at
+  );
+}
+
+function mergeProfilesPreservingRefs(
+  prev: ProfileWithStatus[],
+  next: ProfileWithStatus[]
+): ProfileWithStatus[] {
+  if (prev.length === 0) return next;
+  const prevMap = new Map(prev.map((p) => [p.id, p]));
+  let allSame = prev.length === next.length;
+  const merged = next.map((item, idx) => {
+    const old = prevMap.get(item.id);
+    if (old && isSameProfile(old, item) && isSameRuntime(old.runtime, item.runtime)) {
+      if (prev[idx] !== old) allSame = false;
+      return old;
+    }
+    allSame = false;
+    return item;
+  });
+  return allSame ? prev : merged;
+}
+
+const FrozenWhenHidden = memo(
+  function FrozenWhenHidden({
+    children,
+  }: {
+    active: boolean;
+    children: React.ReactNode;
+  }) {
+    return <>{children}</>;
+  },
+  (prev, next) => !prev.active && !next.active
+);
+
 export function App() {
   const [tab, setTab] = useState<NavTab>("profiles");
   const [loading, setLoading] = useState(true);
@@ -79,40 +139,26 @@ export function App() {
     label: string;
   } | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
-  const [mountedModals, setMountedModals] = useState({
-    profile: false,
-    template: false,
-    palette: false,
-    confirm: false,
-  });
-
-  useEffect(() => {
-    setMountedModals((prev) => {
-      const nextProfile = prev.profile || modalOpen;
-      const nextTemplate = prev.template || tplModalOpen;
-      const nextPalette = prev.palette || paletteOpen;
-      const nextConfirm = prev.confirm || confirmDelete !== null;
-      if (
-        nextProfile === prev.profile &&
-        nextTemplate === prev.template &&
-        nextPalette === prev.palette &&
-        nextConfirm === prev.confirm
-      ) {
-        return prev;
-      }
-      return {
-        profile: nextProfile,
-        template: nextTemplate,
-        palette: nextPalette,
-        confirm: nextConfirm,
-      };
-    });
-  }, [modalOpen, tplModalOpen, paletteOpen, confirmDelete]);
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const templatesRef = useRef(templates);
+  templatesRef.current = templates;
+  const apiUrlRef = useRef(apiInfo?.api_url);
+  apiUrlRef.current = apiInfo?.api_url;
+  const confirmDeleteRef = useRef(confirmDelete);
+  confirmDeleteRef.current = confirmDelete;
+  const deletingBusyRef = useRef(deletingBusy);
+  deletingBusyRef.current = deletingBusy;
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const pushToast = useCallback(
     (kind: ToastItem["kind"], message: string) => {
@@ -157,12 +203,33 @@ export function App() {
   const refreshProfilesOnly = useCallback(async () => {
     try {
       const pList = await api.listProfiles();
-      setProfiles(pList);
-      syncRunningCount(pList);
+      setProfiles((prev) => {
+        const merged = mergeProfilesPreservingRefs(prev, pList);
+        if (merged !== prev) {
+          syncRunningCount(merged);
+        }
+        return merged;
+      });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
   }, [syncRunningCount]);
+
+  const upsertProfile = useCallback(
+    (created: Profile) => {
+      setProfiles((prev) => {
+        const existing = prev.find((p) => p.id === created.id);
+        if (existing && isSameProfile(existing, created)) {
+          return prev;
+        }
+        const item = toProfileWithStatus(created, existing?.runtime);
+        const next = [item, ...prev.filter((p) => p.id !== created.id)];
+        syncRunningCount(next);
+        return next;
+      });
+    },
+    [syncRunningCount]
+  );
 
   // Initial single-call bootstrap + live Tauri push events (fallback poll only in browser mode)
   useEffect(() => {
@@ -176,6 +243,10 @@ export function App() {
         .subscribeEvents((ev) => {
           if (ev.type === "profile_started") {
             setProfiles((prev) => {
+              const target = prev.find((p) => p.id === ev.status.profile_id);
+              if (target && isSameRuntime(target.runtime, ev.status)) {
+                return prev;
+              }
               const next = prev.map((p) =>
                 p.id === ev.status.profile_id ? { ...p, runtime: ev.status } : p
               );
@@ -184,11 +255,24 @@ export function App() {
             });
           } else if (ev.type === "profile_stopped") {
             setProfiles((prev) => {
+              const target = prev.find((p) => p.id === ev.profile_id);
+              if (!target || !target.runtime.running) {
+                return prev;
+              }
               const next = prev.map((p) =>
                 p.id === ev.profile_id
                   ? { ...p, runtime: stoppedRuntime(ev.profile_id) }
                   : p
               );
+              syncRunningCount(next);
+              return next;
+            });
+          } else if (ev.type === "profile_upserted") {
+            upsertProfile(ev.profile);
+          } else if (ev.type === "profile_deleted") {
+            setProfiles((prev) => {
+              if (!prev.some((p) => p.id === ev.profile_id)) return prev;
+              const next = prev.filter((p) => p.id !== ev.profile_id);
               syncRunningCount(next);
               return next;
             });
@@ -217,7 +301,7 @@ export function App() {
       }
     }, 10000);
     return () => clearInterval(timer);
-  }, [refreshAll, refreshProfilesOnly, syncRunningCount]);
+  }, [refreshAll, refreshProfilesOnly, syncRunningCount, upsertProfile]);
 
   // Global keyboard shortcuts (Ctrl+K, /, N, 1/2/3)
   const anyModalOpen = modalOpen || tplModalOpen || paletteOpen || confirmDelete !== null;
@@ -262,24 +346,14 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [anyModalOpen]);
 
-  const upsertProfile = useCallback(
-    (created: Profile) => {
-      setProfiles((prev) => {
-        const existing = prev.find((p) => p.id === created.id);
-        const item = toProfileWithStatus(created, existing?.runtime);
-        const next = [item, ...prev.filter((p) => p.id !== created.id)];
-        syncRunningCount(next);
-        return next;
-      });
+  const handleCreate = useCallback(
+    async (req: CreateProfileRequest) => {
+      const created = await api.createProfile(req);
+      upsertProfile(created);
+      pushToast("success", `已创建环境「${created.name}」`);
     },
-    [syncRunningCount]
+    [pushToast, upsertProfile]
   );
-
-  const handleCreate = async (req: CreateProfileRequest) => {
-    const created = await api.createProfile(req);
-    upsertProfile(created);
-    pushToast("success", `已创建环境「${created.name}」`);
-  };
 
   const handleStart = useCallback(
     async (id: string) => {
@@ -302,26 +376,33 @@ export function App() {
     [pushToast, setActionBusy, syncRunningCount]
   );
 
-  const handleCreateAndStart = async (req: CreateProfileRequest) => {
-    const created = await api.createProfile(req);
-    upsertProfile(created);
-    pushToast("info", `已创建「${created.name}」，正在启动...`);
-    void handleStart(created.id);
-  };
+  const handleCreateAndStart = useCallback(
+    async (req: CreateProfileRequest) => {
+      const created = await api.createProfile(req);
+      upsertProfile(created);
+      pushToast("info", `已创建「${created.name}」，正在启动...`);
+      void handleStart(created.id);
+    },
+    [handleStart, pushToast, upsertProfile]
+  );
 
-  const handleUpdate = async (id: string, patch: UpdateProfileRequest) => {
-    const updated = await api.updateProfile(id, patch);
-    setProfiles((prev) =>
-      prev.map((p) => (p.id === id ? toProfileWithStatus(updated, p.runtime) : p))
-    );
-    pushToast("success", "环境配置已更新");
-  };
+  const handleUpdate = useCallback(
+    async (id: string, patch: UpdateProfileRequest) => {
+      const updated = await api.updateProfile(id, patch);
+      setProfiles((prev) =>
+        prev.map((p) => (p.id === id ? toProfileWithStatus(updated, p.runtime) : p))
+      );
+      pushToast("success", "环境配置已更新");
+    },
+    [pushToast]
+  );
 
-  const handleDeleteConfirmed = async () => {
-    if (!confirmDelete) return;
-    const { ids, label } = confirmDelete;
+  const handleDeleteConfirmed = useCallback(async () => {
+    const target = confirmDeleteRef.current;
+    if (!target) return;
+    const { ids, label } = target;
     const idSet = new Set(ids);
-    const snapshot = profiles;
+    const snapshot = profilesRef.current;
 
     setDeletingBusy(true);
     setErrorBanner(null);
@@ -346,11 +427,11 @@ export function App() {
     } finally {
       setDeletingBusy(false);
     }
-  };
+  }, [pushToast, syncRunningCount]);
 
   const handleStop = useCallback(
     async (id: string) => {
-      const prevRuntime = profiles.find((p) => p.id === id)?.runtime;
+      const prevRuntime = profilesRef.current.find((p) => p.id === id)?.runtime;
       setActionBusy(id, "stopping");
       setErrorBanner(null);
       // Optimistic stopped state
@@ -379,7 +460,7 @@ export function App() {
         setActionBusy(id, undefined);
       }
     },
-    [profiles, pushToast, setActionBusy, syncRunningCount]
+    [pushToast, setActionBusy, syncRunningCount]
   );
 
   const handleBatchStart = useCallback(
@@ -445,7 +526,9 @@ export function App() {
   );
 
   const handleStopAll = useCallback(async () => {
-    const runningIds = profiles.filter((p) => p.runtime.running).map((p) => p.id);
+    const runningIds = profilesRef.current
+      .filter((p) => p.runtime.running)
+      .map((p) => p.id);
     if (runningIds.length === 0) return;
     setProfiles((prev) => {
       const next = prev.map((p) =>
@@ -461,7 +544,7 @@ export function App() {
       await refreshProfilesOnly();
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  }, [profiles, pushToast, refreshProfilesOnly, syncRunningCount]);
+  }, [pushToast, refreshProfilesOnly, syncRunningCount]);
 
   const handleCloneProfile = useCallback(
     async (id: string) => {
@@ -524,30 +607,39 @@ export function App() {
     setModalOpen(true);
   }, []);
 
-  const handleCreateTemplate = async (req: CreateTemplateRequest) => {
-    const created = await api.createTemplate(req);
-    setTemplates((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
-    pushToast("success", `已保存模板「${created.name}」`);
-  };
+  const handleCreateTemplate = useCallback(
+    async (req: CreateTemplateRequest) => {
+      const created = await api.createTemplate(req);
+      setTemplates((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
+      pushToast("success", `已保存模板「${created.name}」`);
+    },
+    [pushToast]
+  );
 
-  const handleUpdateTemplate = async (id: string, patch: UpdateTemplateRequest) => {
-    const updated = await api.updateTemplate(id, patch);
-    setTemplates((prev) => prev.map((t) => (t.id === id ? updated : t)));
-    pushToast("success", "模板已更新");
-  };
+  const handleUpdateTemplate = useCallback(
+    async (id: string, patch: UpdateTemplateRequest) => {
+      const updated = await api.updateTemplate(id, patch);
+      setTemplates((prev) => prev.map((t) => (t.id === id ? updated : t)));
+      pushToast("success", "模板已更新");
+    },
+    [pushToast]
+  );
 
-  const handleDeleteTemplate = async (id: string) => {
-    setErrorBanner(null);
-    const snapshot = templates;
-    setTemplates((prev) => prev.filter((t) => t.id !== id));
-    try {
-      await api.deleteTemplate(id);
-      pushToast("info", "模板已删除");
-    } catch (e) {
-      setTemplates(snapshot);
-      setErrorBanner(e instanceof Error ? e.message : String(e));
-    }
-  };
+  const handleDeleteTemplate = useCallback(
+    async (id: string) => {
+      setErrorBanner(null);
+      const snapshot = templatesRef.current;
+      setTemplates((prev) => prev.filter((t) => t.id !== id));
+      try {
+        await api.deleteTemplate(id);
+        pushToast("info", "模板已删除");
+      } catch (e) {
+        setTemplates(snapshot);
+        setErrorBanner(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [pushToast]
+  );
 
   const handleCopyCdp = useCallback(
     async (ws: string) => {
@@ -563,28 +655,43 @@ export function App() {
     pushToast("info", `已扫描到 ${list.length} 个内核`);
   }, [pushToast]);
 
-  const handleAddKernel = async (req: AddKernelRequest) => {
-    const created = await api.addKernel(req);
-    setKernels((prev) => {
-      const base = created.is_default
-        ? prev.map((k) => ({ ...k, is_default: false }))
-        : prev;
-      return [created, ...base.filter((k) => k.id !== created.id)];
-    });
-    pushToast("success", `已导入内核「${req.name}」`);
-  };
+  const handleAddKernel = useCallback(
+    async (req: AddKernelRequest) => {
+      const created = await api.addKernel(req);
+      setKernels((prev) => {
+        const base = created.is_default
+          ? prev.map((k) => ({ ...k, is_default: false }))
+          : prev;
+        return [created, ...base.filter((k) => k.id !== created.id)];
+      });
+      pushToast("success", `已导入内核「${req.name}」`);
+    },
+    [pushToast]
+  );
 
-  const handleSetDefaultKernel = async (id: string) => {
-    setKernels((prev) => prev.map((k) => ({ ...k, is_default: k.id === id })));
-    await api.setDefaultKernel(id);
-    pushToast("success", "默认内核已更新");
-  };
+  const handleSetDefaultKernel = useCallback(
+    async (id: string) => {
+      setKernels((prev) => prev.map((k) => ({ ...k, is_default: k.id === id })));
+      await api.setDefaultKernel(id);
+      pushToast("success", "默认内核已更新");
+    },
+    [pushToast]
+  );
 
-  const handleDeleteKernel = async (id: string) => {
-    setKernels((prev) => prev.filter((k) => k.id !== id));
-    await api.deleteKernel(id);
-    pushToast("info", "内核已移除");
-  };
+  const handleDeleteKernel = useCallback(
+    async (id: string) => {
+      setKernels((prev) => prev.filter((k) => k.id !== id));
+      await api.deleteKernel(id);
+      pushToast("info", "内核已移除");
+    },
+    [pushToast]
+  );
+
+  const handleReloadKernels = useCallback(async () => {
+    const list = await api.listKernels();
+    setKernels(list);
+    pushToast("success", "已加载新安装的内核");
+  }, [pushToast]);
 
   const runningCount = useMemo(
     () => profiles.filter((p) => p.runtime.running).length,
@@ -603,8 +710,56 @@ export function App() {
     setModalOpen(true);
   }, []);
 
+  const closeProfileModal = useCallback(() => {
+    setModalOpen(false);
+    setInitialTemplate(null);
+  }, []);
+
+  const openCreateTemplateModal = useCallback(() => {
+    setEditingTpl(null);
+    setPrefillTpl(null);
+    setTplModalOpen(true);
+  }, []);
+
+  const openEditTemplateModal = useCallback((tpl: ProfileTemplate) => {
+    setEditingTpl(tpl);
+    setPrefillTpl(null);
+    setTplModalOpen(true);
+  }, []);
+
+  const closeTemplateModal = useCallback(() => {
+    setTplModalOpen(false);
+    setPrefillTpl(null);
+  }, []);
+
+  const openCommandPalette = useCallback(() => {
+    setPaletteOpen(true);
+  }, []);
+
+  const closeCommandPalette = useCallback(() => {
+    setPaletteOpen(false);
+  }, []);
+
   const handleDeleteRequest = useCallback((ids: string[], label: string) => {
     setConfirmDelete({ ids, label });
+  }, []);
+
+  const closeConfirmDialog = useCallback(() => {
+    if (!deletingBusyRef.current) {
+      setConfirmDelete(null);
+    }
+  }, []);
+
+  const handleCopyApi = useCallback(() => {
+    const url = apiUrlRef.current;
+    if (url) {
+      void navigator.clipboard.writeText(url);
+      pushToast("success", "已复制 Local API 地址");
+    }
+  }, [pushToast]);
+
+  const clearErrorBanner = useCallback(() => {
+    setErrorBanner(null);
   }, []);
 
   return (
@@ -616,8 +771,8 @@ export function App() {
         profileCount={profiles.length}
         templateCount={templates.length}
         kernelCount={kernels.length}
-        onOpenCommandPalette={() => setPaletteOpen(true)}
-        onStopAll={() => void handleStopAll()}
+        onOpenCommandPalette={openCommandPalette}
+        onStopAll={handleStopAll}
       />
 
       <main className="flex-1 flex flex-col min-w-0 p-6 gap-4 overflow-hidden">
@@ -626,7 +781,7 @@ export function App() {
             <span>{errorBanner}</span>
             <button
               type="button"
-              onClick={() => setErrorBanner(null)}
+              onClick={clearErrorBanner}
               className="text-xs underline cursor-pointer"
             >
               关闭
@@ -641,30 +796,30 @@ export function App() {
             aria-hidden={tab !== "profiles"}
             inert={tab !== "profiles"}
           >
-          <ProfileTable
-            loading={loading}
-            profiles={profiles}
-            templates={templates}
-            busyActions={busyActions}
-            searchInputRef={searchInputRef}
-            onCreateClick={openCreateModal}
-            onEditClick={openEditModal}
-            onDeleteRequest={handleDeleteRequest}
-            onStartClick={(id) => void handleStart(id)}
-            onStopClick={(id) => void handleStop(id)}
-            onBatchStart={(ids) => void handleBatchStart(ids)}
-            onBatchStop={(ids) => void handleBatchStop(ids)}
-            onStopAllClick={() => void handleStopAll()}
-            onCloneClick={(id) => void handleCloneProfile(id)}
-            onSaveAsTemplateClick={handleSaveAsTemplate}
-            onQuickCreateFromTemplate={(tpl) =>
-              void handleQuickCreateFromTemplate(tpl)
-            }
-            onApplyTemplateToNew={handleApplyTemplateToNew}
-            onCopyCdp={(ws) => void handleCopyCdp(ws)}
-            onOpenCommandPalette={() => setPaletteOpen(true)}
-          />
-        </div>
+            <FrozenWhenHidden active={tab === "profiles"}>
+              <ProfileTable
+                loading={loading}
+                profiles={profiles}
+                templates={templates}
+                busyActions={busyActions}
+                searchInputRef={searchInputRef}
+                onCreateClick={openCreateModal}
+                onEditClick={openEditModal}
+                onDeleteRequest={handleDeleteRequest}
+                onStartClick={handleStart}
+                onStopClick={handleStop}
+                onBatchStart={handleBatchStart}
+                onBatchStop={handleBatchStop}
+                onStopAllClick={handleStopAll}
+                onCloneClick={handleCloneProfile}
+                onSaveAsTemplateClick={handleSaveAsTemplate}
+                onQuickCreateFromTemplate={handleQuickCreateFromTemplate}
+                onApplyTemplateToNew={handleApplyTemplateToNew}
+                onCopyCdp={handleCopyCdp}
+                onOpenCommandPalette={openCommandPalette}
+              />
+            </FrozenWhenHidden>
+          </div>
 
           <div
             className="veil-tab-panel"
@@ -672,26 +827,18 @@ export function App() {
             aria-hidden={tab !== "templates"}
             inert={tab !== "templates"}
           >
-          <TemplateView
-            templates={templates}
-            busyId={busyTemplateId}
-            onCreateTemplateClick={() => {
-              setEditingTpl(null);
-              setPrefillTpl(null);
-              setTplModalOpen(true);
-            }}
-            onEditTemplateClick={(tpl) => {
-              setEditingTpl(tpl);
-              setPrefillTpl(null);
-              setTplModalOpen(true);
-            }}
-            onDeleteTemplateClick={(id) => void handleDeleteTemplate(id)}
-            onQuickCreateProfile={(tpl) =>
-              void handleQuickCreateFromTemplate(tpl)
-            }
-            onApplyToNewProfile={handleApplyTemplateToNew}
-          />
-        </div>
+            <FrozenWhenHidden active={tab === "templates"}>
+              <TemplateView
+                templates={templates}
+                busyId={busyTemplateId}
+                onCreateTemplateClick={openCreateTemplateModal}
+                onEditTemplateClick={openEditTemplateModal}
+                onDeleteTemplateClick={handleDeleteTemplate}
+                onQuickCreateProfile={handleQuickCreateFromTemplate}
+                onApplyToNewProfile={handleApplyTemplateToNew}
+              />
+            </FrozenWhenHidden>
+          </div>
 
           <div
             className="veil-tab-panel"
@@ -699,82 +846,69 @@ export function App() {
             aria-hidden={tab !== "kernels"}
             inert={tab !== "kernels"}
           >
-          <KernelView
-            kernels={kernels}
-            onRescan={handleRescanKernels}
-            onAddKernel={handleAddKernel}
-            onSetDefault={handleSetDefaultKernel}
-            onDelete={handleDeleteKernel}
-            onReloadKernels={async () => {
-              const list = await api.listKernels();
-              setKernels(list);
-              pushToast("success", "已加载新安装的内核");
-            }}
-          />
+            <FrozenWhenHidden active={tab === "kernels"}>
+              <KernelView
+                kernels={kernels}
+                onRescan={handleRescanKernels}
+                onAddKernel={handleAddKernel}
+                onSetDefault={handleSetDefaultKernel}
+                onDelete={handleDeleteKernel}
+                onReloadKernels={handleReloadKernels}
+              />
+            </FrozenWhenHidden>
           </div>
         </div>
       </main>
 
       <Suspense fallback={null}>
-        {(mountedModals.profile || modalOpen) && (
+        {modalOpen && (
           <ProfileModal
             open={modalOpen}
             editing={editing}
             templates={templates}
             initialTemplate={initialTemplate}
             kernels={kernels}
-            onClose={() => {
-              setModalOpen(false);
-              setInitialTemplate(null);
-            }}
+            onClose={closeProfileModal}
             onSaveCreate={handleCreate}
             onSaveCreateAndStart={handleCreateAndStart}
             onSaveUpdate={handleUpdate}
           />
         )}
 
-        {(mountedModals.template || tplModalOpen) && (
+        {tplModalOpen && (
           <TemplateModal
             open={tplModalOpen}
             editing={editingTpl}
             prefill={prefillTpl}
             kernels={kernels}
-            onClose={() => {
-              setTplModalOpen(false);
-              setPrefillTpl(null);
-            }}
+            onClose={closeTemplateModal}
             onCreate={handleCreateTemplate}
             onUpdate={handleUpdateTemplate}
           />
         )}
 
-        {(mountedModals.palette || paletteOpen) && (
+        {paletteOpen && (
           <CommandPalette
             open={paletteOpen}
             profiles={profiles}
             templates={templates}
             runningCount={runningCount}
             apiUrl={apiInfo?.api_url ?? "http://127.0.0.1:47890"}
-            onClose={() => setPaletteOpen(false)}
+            onClose={closeCommandPalette}
             onCreateProfile={openCreateModal}
-            onStartProfile={(id) => void handleStart(id)}
-            onStopProfile={(id) => void handleStop(id)}
+            onStartProfile={handleStart}
+            onStopProfile={handleStop}
             onEditProfile={openEditModal}
-            onCopyCdp={(ws) => void handleCopyCdp(ws)}
-            onStopAll={() => void handleStopAll()}
-            onQuickCreateTemplate={(tpl) => void handleQuickCreateFromTemplate(tpl)}
+            onCopyCdp={handleCopyCdp}
+            onStopAll={handleStopAll}
+            onQuickCreateTemplate={handleQuickCreateFromTemplate}
             onSwitchTab={setTab}
-            onRescanKernels={() => void handleRescanKernels()}
-            onCopyApi={() => {
-              if (apiInfo?.api_url) {
-                void navigator.clipboard.writeText(apiInfo.api_url);
-                pushToast("success", "已复制 Local API 地址");
-              }
-            }}
+            onRescanKernels={handleRescanKernels}
+            onCopyApi={handleCopyApi}
           />
         )}
 
-        {(mountedModals.confirm || confirmDelete !== null) && (
+        {confirmDelete !== null && (
           <ConfirmDialog
             open={confirmDelete !== null}
             title="确认删除环境"
@@ -784,18 +918,13 @@ export function App() {
                 : ""
             }
             busy={deletingBusy}
-            onCancel={() => {
-              if (!deletingBusy) setConfirmDelete(null);
-            }}
-            onConfirm={() => void handleDeleteConfirmed()}
+            onCancel={closeConfirmDialog}
+            onConfirm={handleDeleteConfirmed}
           />
         )}
       </Suspense>
 
-      <ToastContainer
-        items={toasts}
-        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
-      />
+      <ToastContainer items={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

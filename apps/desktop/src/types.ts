@@ -232,6 +232,8 @@ export interface BatchStartResult {
 export type ManagerEvent =
   | { type: "profile_started"; status: RuntimeProfileStatus }
   | { type: "profile_stopped"; profile_id: string }
+  | { type: "profile_upserted"; profile: Profile }
+  | { type: "profile_deleted"; profile_id: string }
   | { type: "profiles_changed" }
   | { type: "templates_changed" }
   | { type: "kernels_changed" };

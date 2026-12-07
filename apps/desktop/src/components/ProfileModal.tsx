@@ -9,7 +9,7 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type {
   CreateProfileRequest,
@@ -52,7 +52,7 @@ const DEFAULT_PROXY: ProxyConfig = {
   sync_geo: false,
 };
 
-export function ProfileModal({
+export const ProfileModal = memo(function ProfileModal({
   open,
   editing,
   templates,
@@ -951,4 +951,4 @@ export function ProfileModal({
       </form>
     </dialog>
   );
-}
+});

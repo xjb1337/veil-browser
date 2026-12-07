@@ -1,5 +1,5 @@
 import { Check, Copy, Cpu, Layers, LayoutTemplate, Search, Square } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { ApiInfo } from "../types";
 
 export type NavTab = "profiles" | "templates" | "kernels";
@@ -15,7 +15,7 @@ interface SidebarProps {
   onStopAll: () => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   activeTab,
   onSelectTab,
   apiInfo,
@@ -195,4 +195,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

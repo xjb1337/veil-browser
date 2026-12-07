@@ -1,5 +1,5 @@
 import { Pencil, Plus, Sparkles, Trash2, Zap } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { ProfileTemplate } from "../types";
 
 interface TemplateViewProps {
@@ -14,7 +14,7 @@ interface TemplateViewProps {
 
 type FilterScope = "all" | "builtin" | "custom";
 
-export function TemplateView({
+export const TemplateView = memo(function TemplateView({
   templates,
   busyId,
   onCreateTemplateClick,
@@ -194,4 +194,4 @@ export function TemplateView({
       </div>
     </section>
   );
-}
+});

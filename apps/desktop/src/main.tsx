@@ -3,8 +3,17 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./index.css";
 
-createRoot(document.getElementById("root")!).render(
+const strictEnabled =
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_STRICT_MODE === "true";
+
+const rootEl = document.getElementById("root")!;
+const appNode = strictEnabled ? (
   <StrictMode>
     <App />
   </StrictMode>
+) : (
+  <App />
 );
+
+createRoot(rootEl).render(appNode);
